@@ -1,4 +1,5 @@
 name: UK-AQ Stations Daily Sync
+run-name: ${{ inputs.scheduler_due_at != '' && format('UK-AQ Stations Daily Sync · {0}', inputs.scheduler_due_at) || 'UK-AQ Stations Daily Sync' }}
 
 permissions:
   contents: write
@@ -10,13 +11,49 @@ on:
   #   schedule:
   #     - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      scheduler_due_at:
+        description: "Reserved for the Ingest scheduler. Leave empty for ordinary manual runs."
+        required: false
+        type: string
 
 concurrency:
   group: uk-aq-stations-daily
   cancel-in-progress: false
 
 jobs:
+  admit-scheduled-slot:
+    if: inputs.scheduler_due_at != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      admitted_attempt: ${{ steps.claim.outputs.admitted_attempt }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+
+      - name: Claim the scheduled Daily Stations slot
+        id: claim
+        env:
+          INPUT_SCHEDULER_DUE_AT: ${{ inputs.scheduler_due_at }}
+          SUPABASE_URL: ${{ vars.OBS_AQIDB_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.OBS_AQIDB_SECRET_KEY }}
+        run: node scripts/claim_stations_daily_slot.mjs
+
   sync-stations:
+    needs: admit-scheduled-slot
+    # A producer-only rerun can reuse upstream outputs from an earlier attempt.
+    if: >-
+      ${{ !cancelled() &&
+          ((inputs.scheduler_due_at == '' && needs.admit-scheduled-slot.result == 'skipped') ||
+           (needs.admit-scheduled-slot.result == 'success' &&
+            needs.admit-scheduled-slot.outputs.admitted_attempt == github.run_attempt)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

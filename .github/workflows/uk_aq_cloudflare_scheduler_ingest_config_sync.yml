@@ -87,7 +87,7 @@ jobs:
             --remote \
             --config "${WRANGLER_CONFIG}" \
             --json \
-            --command "select job_key, enabled, target_type, cron_expr, timezone, github_repo, github_workflow_file, github_ref, github_inputs_json, cloud_run_url, cloud_run_method, cloud_run_headers_json, cloud_run_body_json, dry_run, notes from scheduler_jobs order by job_key" \
+            --command "select job_key, enabled, target_type, cron_expr, timezone, github_repo, github_workflow_file, github_ref, github_inputs_json, cloud_run_url, cloud_run_method, cloud_run_headers_json, cloud_run_body_json, dry_run, notes, github_dispatch_retry_enabled, github_dispatch_retry_generation from scheduler_jobs order by job_key" \
             > /tmp/scheduler_jobs_remote.json
 
           python3 - <<'PY'
@@ -110,6 +110,16 @@ jobs:
                       f"Remote D1 job {job_key} has invalid deployment-managed cloud_run_url: {actual_url!r}"
                   )
               expected_job["cloud_run_url"] = actual_url
+          for actual_job in actual_jobs:
+              generation = actual_job.pop("github_dispatch_retry_generation")
+              valid_generation = isinstance(generation, str) and len(generation) == 32 and all(
+                  digit in "0123456789abcdef" for digit in generation
+              )
+              if actual_job["github_dispatch_retry_enabled"] == 1:
+                  if not valid_generation:
+                      raise SystemExit(f"Remote D1 job {actual_job['job_key']} has no valid retry generation")
+              elif generation is not None:
+                  raise SystemExit(f"Remote D1 job {actual_job['job_key']} has an unexpected retry generation")
           if actual_jobs != expected_jobs:
               raise SystemExit(
                   "Remote D1 scheduler_jobs rows do not match jobs.toml\n"
