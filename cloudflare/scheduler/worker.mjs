@@ -1,4 +1,9 @@
 import { jsonResponse, logJson, nowIso, readSecret } from "./shared.mjs";
+import { retryD1 } from "./d1.mjs";
+import {
+  dispatchInitialGitHubAttempt, githubRetryPolicy, initialGitHubRetrySlot,
+  processGitHubRetrySlot, GITHUB_RETRY_WINDOW_MS, SLOT_INPUT,
+} from "./github_retries.mjs";
 
 export const SCHEDULER_NAME = "uk-aq-cron-scheduler-ingest";
 export const WORKER_NAME = "uk-aq-cron-scheduler-ingest";
@@ -338,6 +343,8 @@ function parseSchedulerJobRow(row) {
     timezone,
     dry_run: dryRun,
     notes: trimText(row.notes) || null,
+    github_dispatch_retry_enabled: row.github_dispatch_retry_enabled ?? 0,
+    github_dispatch_retry_generation: row.github_dispatch_retry_generation ?? null,
   };
 
   if (targetType === "github_workflow") {
@@ -381,7 +388,10 @@ function bindStatement(db, sql, params = []) {
 
 async function dbAll(db, sql, params = []) {
   const result = await bindStatement(db, sql, params).all();
-  return Array.isArray(result?.results) ? result.results : [];
+  if (result?.success === false || !Array.isArray(result?.results)) {
+    throw new Error(result?.error ?? "D1 returned no query results");
+  }
+  return result.results;
 }
 
 async function dbFirst(db, sql, params = []) {
@@ -390,100 +400,105 @@ async function dbFirst(db, sql, params = []) {
 }
 
 async function dbRun(db, sql, params = []) {
-  return bindStatement(db, sql, params).run();
+  const result = await bindStatement(db, sql, params).run();
+  if (result?.success === false || !Number.isInteger(result?.meta?.changes)) {
+    throw new Error(result?.error ?? "D1 returned no write receipt");
+  }
+  return result.meta;
 }
 
 export function createSchedulerStore(db) {
   const schedulerDb = requireD1Db(db);
+  const operationContext = (context, phase) => ({ scheduler_name: SCHEDULER_NAME, ...context, phase });
+  const read = (query, sql, params, context, phase) => retryD1(
+    () => query(schedulerDb, sql, params), operationContext(context, phase),
+  );
+
+  async function writeClaim(sql, params, lookup, lookupParams, context) {
+    const token = crypto.randomUUID();
+    // Use the base D1 binding for primary reads when the write receipt is lost.
+    const readClaim = () => dbFirst(schedulerDb, lookup, lookupParams);
+    const row = await retryD1(
+      async () => {
+        const result = await dbRun(schedulerDb, sql, [...params, token]);
+        if (result.changes > 0 && result.last_row_id > 0) {
+          return { id: result.last_row_id, claim_token: token };
+        }
+        return readClaim();
+      },
+      context,
+      async () => (await readClaim()) ?? undefined,
+    );
+    return { row, owned: row?.claim_token === token };
+  }
+
+  function writePatch(table, id, patch, guard, guardParams, context) {
+    const fields = Object.keys(patch);
+    const values = Object.values(patch);
+    return retryD1(
+      async () => {
+        const result = await dbRun(schedulerDb,
+          `update ${table} set ${fields.map((field) => `${field} = ?`).join(", ")}
+           where id = ? and ${guard}`,
+          [...values, id, ...guardParams],
+        );
+        return result.changes === 1;
+      },
+      context,
+      async () => {
+        const row = await dbFirst(schedulerDb,
+          `select ${fields.join(", ")}, (${guard}) as can_update from ${table} where id = ?`,
+          [...guardParams, id],
+        );
+        if (row && fields.every((field) => row[field] === patch[field])) return true;
+        return row?.can_update === 1 ? undefined : false;
+      },
+    );
+  }
 
   return {
-    async getLatestFinishedRun(schedulerName, minuteSlot) {
-      return dbFirst(
-        schedulerDb,
-        `
-          select id, scheduler_name, started_at, evaluation_window_end
-          from scheduler_runs
-          where scheduler_name = ?
-            and status = 'finished'
-            and evaluation_window_end is not null
-            and evaluation_window_end < ?
-          order by evaluation_window_end desc, id desc
-          limit 1
-        `,
-        [schedulerName, minuteSlot],
+    getLatestFinishedRun(schedulerName, minuteSlot) {
+      return read(
+        dbFirst,
+        `select id, scheduler_name, started_at, evaluation_window_end
+         from scheduler_runs
+         where scheduler_name = ? and status = 'finished'
+           and evaluation_window_end is not null and evaluation_window_end < ?
+         order by evaluation_window_end desc, id desc limit 1`,
+        [schedulerName, minuteSlot], { scheduler_name: schedulerName, minute_slot: minuteSlot }, "read_latest_window",
       );
     },
 
     async claimMinute(run) {
-      const result = await dbRun(
-        schedulerDb,
-        `
-          insert or ignore into scheduler_runs (
-            scheduler_name,
-            minute_slot,
-            trigger_source,
-            started_at,
-            status,
-            previous_run_started_at,
-            evaluation_window_start,
-            evaluation_window_end,
-            jobs_checked,
-            jobs_due,
-            jobs_claimed,
-            jobs_dispatched,
-            jobs_failed,
-            error_message
-          ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
+      const context = { scheduler_name: run.scheduler_name, minute_slot: run.minute_slot };
+      const { row, owned } = await writeClaim(
+        `insert into scheduler_runs (
+           scheduler_name, minute_slot, trigger_source, started_at, status, previous_run_started_at,
+           evaluation_window_start, evaluation_window_end, jobs_checked, jobs_due, jobs_claimed,
+           jobs_dispatched, jobs_failed, error_message, claim_token
+         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         on conflict(scheduler_name, minute_slot) do nothing`,
         [
-          run.scheduler_name,
-          run.minute_slot,
-          run.trigger_source,
-          run.started_at,
-          run.status,
-          run.previous_run_started_at,
-          run.evaluation_window_start,
-          run.evaluation_window_end,
-          run.jobs_checked,
-          run.jobs_due,
-          run.jobs_claimed,
-          run.jobs_dispatched,
-          run.jobs_failed,
-          run.error_message,
+          run.scheduler_name, run.minute_slot, run.trigger_source, run.started_at, run.status,
+          run.previous_run_started_at, run.evaluation_window_start, run.evaluation_window_end,
+          run.jobs_checked, run.jobs_due, run.jobs_claimed, run.jobs_dispatched, run.jobs_failed, run.error_message,
         ],
+        `select id, status, trigger_source, claim_token from scheduler_runs
+         where scheduler_name = ? and minute_slot = ?`,
+        [run.scheduler_name, run.minute_slot], operationContext(context, "claim_minute"),
       );
-      if (Number(result?.meta?.changes ?? 0) > 0) {
-        return {
-          claimed: true,
-          scheduler_run_id: Number(result?.meta?.last_row_id ?? 0) || null,
-          run_status: "started",
-          trigger_source: run.trigger_source,
-        };
-      }
-      const existing = await dbFirst(
-        schedulerDb,
-        `
-          select id, status, trigger_source
-          from scheduler_runs
-          where scheduler_name = ? and minute_slot = ?
-          limit 1
-        `,
-        [run.scheduler_name, run.minute_slot],
-      );
-      if (!existing) {
-        throw new Error("Scheduler minute claim was not recorded");
-      }
+      if (!row) throw new Error("Scheduler minute claim was not recorded");
       return {
-        claimed: false,
-        scheduler_run_id: Number(existing.id) || null,
-        run_status: boundedText(existing.status, 64) || "unknown",
-        trigger_source: boundedText(existing.trigger_source, 64) || null,
+        claimed: owned,
+        scheduler_run_id: row.id,
+        run_status: row.status ?? "started",
+        trigger_source: row.trigger_source ?? run.trigger_source,
       };
     },
 
-    async listEnabledJobs() {
-      return dbAll(
-        schedulerDb,
+    listEnabledJobs(context) {
+      return read(
+        dbAll,
         `
           select
             job_key,
@@ -502,71 +517,90 @@ export function createSchedulerStore(db) {
             dry_run,
             notes,
             created_at,
-            updated_at
+            updated_at,
+            github_dispatch_retry_enabled,
+            github_dispatch_retry_generation
           from scheduler_jobs
           where enabled = 1
           order by job_key
         `,
+        [], context, "list_jobs",
       );
     },
 
-    async claimDispatch(claim) {
-      const result = await dbRun(
-        schedulerDb,
-        `
-          insert or ignore into scheduler_dispatches (
-            job_key,
-            due_at,
-            claimed_at,
-            dispatched_at,
-            target_type,
-            dry_run,
-            dispatch_status,
-            reason,
-            response_status,
-            response_preview
-          ) values (?, ?, ?, null, ?, ?, 'claimed', null, null, null)
-        `,
-        [
-          claim.job_key,
-          claim.due_at,
-          claim.claimed_at,
-          claim.target_type,
-          claim.dry_run,
-        ],
-      );
-      const changes = Number(result?.meta?.changes ?? 0);
-      return changes > 0 ? Number(result?.meta?.last_row_id ?? 0) || null : null;
-    },
-
-    async updateDispatch(dispatchId, patch) {
-      const patchColumns = [
-        "dispatched_at",
-        "dispatch_status",
-        "reason",
-        "response_status",
-        "response_preview",
-        "next_reconcile_at",
-        "reconcile_stage",
-        "ingest_status",
-      ].filter((column) => Object.prototype.hasOwnProperty.call(patch, column));
-      if (patchColumns.length === 0) {
-        return;
+    async claimDispatch(claim, context, retrySlot) {
+      const values = [claim.job_key, claim.due_at, claim.claimed_at, claim.target_type, claim.dry_run];
+      let retryColumns = "";
+      let insertion = "values (?, ?, ?, ?, ?, 'claimed', ?)";
+      if (retrySlot) {
+        retryColumns = `, retry_generation, retry_state, retry_deadline_at, retry_next_at,
+                        retry_write_token, retry_attempts_json, retry_reason`;
+        insertion = `select ?, ?, ?, ?, ?, 'claimed', input.token, input.generation,
+                            'submitting', input.deadline, input.next_at, input.write_token,
+                            input.attempts, 'initial_submission_claimed'
+                     from scheduler_jobs j, (select ? as job_key, ? as generation, ? as deadline,
+                          ? as next_at, ? as write_token, ? as attempts, ? as token) input
+                     where j.job_key = input.job_key and j.enabled = 1 and j.dry_run = 0
+                       and j.github_dispatch_retry_enabled = 1
+                       and j.github_dispatch_retry_generation = input.generation`;
+        values.push(claim.job_key, retrySlot.retry_generation, retrySlot.retry_deadline_at,
+          retrySlot.retry_next_at, retrySlot.retry_write_token, retrySlot.retry_attempts_json);
       }
-      await dbRun(
-        schedulerDb,
-        `
-          update scheduler_dispatches
-          set ${patchColumns.map((column) => `${column} = ?`).join(",\n              ")}
-          where id = ?
-        `,
-        [...patchColumns.map((column) => patch[column]), dispatchId],
+      const { row, owned } = await writeClaim(
+        `insert into scheduler_dispatches (
+           job_key, due_at, claimed_at, target_type, dry_run, dispatch_status, claim_token${retryColumns}
+         ) ${insertion}
+         on conflict(job_key, due_at) do nothing`,
+        values,
+        "select id, claim_token from scheduler_dispatches where job_key = ? and due_at = ?",
+        [claim.job_key, claim.due_at], operationContext(context, "claim_dispatch"),
+      );
+      if (!row) throw new Error("Scheduler dispatch claim was not recorded");
+      return owned ? row.id : null;
+    },
+
+    async updateDispatch(dispatchId, patch, context, expected = { dispatch_status: "claimed" }) {
+      const conditions = Object.keys(expected).map((field) => `${field} is ?`).join(" and ");
+      const updated = await writePatch("scheduler_dispatches", dispatchId, patch, conditions,
+        Object.values(expected), operationContext({ ...context, dispatch_id: dispatchId }, "update_dispatch"));
+      if (!updated && expected.dispatch_status === "claimed") {
+        throw new Error("Scheduler dispatch update did not match its claim");
+      }
+      return updated;
+    },
+
+    listGitHubRetrySlots(now, context) {
+      return read(
+        dbAll,
+        `select id, job_key, due_at, retry_generation, retry_state, retry_deadline_at, retry_next_at,
+                retry_write_token, retry_attempts_json, retry_reason
+         from scheduler_dispatches
+         where retry_state in ('pending', 'submitting') and retry_next_at <= ?
+         order by retry_next_at, due_at limit 8`,
+        [now], context, "list_github_retries",
       );
     },
 
-    async listDueBlondonNodesReconciliations(nowIsoText) {
-      return dbAll(
-        schedulerDb,
+    async updateGitHubRetry(slot, patch, context, claiming = false) {
+      const token = crypto.randomUUID();
+      const policyGuard = claiming ? `and retry_state = 'pending'
+        and retry_next_at <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        and retry_deadline_at > strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        and exists (
+          select 1 from scheduler_jobs j
+          where j.job_key = scheduler_dispatches.job_key and j.enabled = 1 and j.dry_run = 0
+            and j.github_dispatch_retry_enabled = 1
+            and j.github_dispatch_retry_generation = scheduler_dispatches.retry_generation
+        )` : "";
+      const updated = await writePatch("scheduler_dispatches", slot.id, { ...patch, retry_write_token: token },
+        `retry_write_token = ? ${policyGuard}`, [slot.retry_write_token],
+        operationContext({ ...context, dispatch_id: slot.id }, claiming ? "claim_github_retry" : "update_github_retry"));
+      return updated ? { ...slot, ...patch, retry_write_token: token } : null;
+    },
+
+    listDueBlondonNodesReconciliations(nowIsoText, context) {
+      return read(
+        dbAll,
         `
           select
             d.id,
@@ -583,124 +617,61 @@ export function createSchedulerStore(db) {
             and d.next_reconcile_at <= ?
           order by d.next_reconcile_at asc, d.id asc
         `,
-        [BLONDON_NODES_JOB_KEY, nowIsoText],
+        [BLONDON_NODES_JOB_KEY, nowIsoText], { ...context, job_key: BLONDON_NODES_JOB_KEY },
+        "list_nodes_reconciliations",
       );
     },
 
-    async finishBlondonNodesResponse(dispatchId, patch) {
-      const result = await dbRun(
-        schedulerDb,
-        `
-          update scheduler_dispatches
-          set dispatched_at = ?,
-              dispatch_status = ?,
-              reason = ?,
-              response_status = ?,
-              response_preview = ?,
-              next_reconcile_at = null,
-              reconcile_stage = null
-          where id = ?
-            and dispatch_status in ('claimed', 'waiting_response')
-        `,
-        [
-          patch.dispatched_at,
-          patch.dispatch_status,
-          patch.reason ?? null,
-          patch.response_status ?? null,
-          patch.response_preview ?? null,
-          dispatchId,
-        ],
-      );
-      return Number(result?.meta?.changes ?? 0) > 0;
+    finishBlondonNodesResponse(dispatchId, patch, context) {
+      return writePatch("scheduler_dispatches", dispatchId, {
+        ...patch, next_reconcile_at: null, reconcile_stage: null,
+      }, "dispatch_status in ('claimed', 'waiting_response')", [],
+      operationContext({ ...context, dispatch_id: dispatchId }, "finish_nodes_response"));
     },
 
-    async recordBlondonNodesProxyTimeout(dispatchId, patch) {
-      await dbRun(
-        schedulerDb,
-        `
-          update scheduler_dispatches
-          set reason = ?,
-              response_status = ?,
-              response_preview = ?
-          where id = ?
-            and dispatch_status = 'waiting_response'
-        `,
-        [patch.reason, patch.response_status ?? null, patch.response_preview ?? null, dispatchId],
-      );
+    recordBlondonNodesProxyTimeout(dispatchId, patch, context) {
+      return writePatch("scheduler_dispatches", dispatchId, patch, "dispatch_status = 'waiting_response'", [],
+        operationContext({ ...context, dispatch_id: dispatchId }, "record_nodes_proxy_timeout"));
     },
 
-    async finishRun(runId, patch) {
-      await dbRun(
-        schedulerDb,
-        `
-          update scheduler_runs
-          set status = ?,
-              finished_at = ?,
-              previous_run_started_at = ?,
-              evaluation_window_start = ?,
-              evaluation_window_end = ?,
-              jobs_checked = ?,
-              jobs_due = ?,
-              jobs_claimed = ?,
-              jobs_dispatched = ?,
-              jobs_failed = ?,
-              error_message = ?
-          where id = ?
-        `,
-        [
-          patch.status,
-          patch.finished_at,
-          patch.previous_run_started_at,
-          patch.evaluation_window_start,
-          patch.evaluation_window_end,
-          patch.jobs_checked,
-          patch.jobs_due,
-          patch.jobs_claimed,
-          patch.jobs_dispatched,
-          patch.jobs_failed,
-          patch.error_message ?? null,
-          runId,
-        ],
-      );
+    async finishRun(runId, patch, context) {
+      if (!await writePatch("scheduler_runs", runId, patch, "status = 'started'", [],
+        operationContext({ ...context, scheduler_run_id: runId }, "finish_run"))) {
+        throw new Error("Scheduler run update did not match its claim");
+      }
     },
   };
 }
 
-async function dispatchGitHubWorkflow(job, env) {
+async function githubWorkflowRequest(job, env) {
   const token = trimText(await readSecret(env.UK_AQ_GITHUB_WORKFLOW_DISPATCH_PAT));
   if (!token) {
     throw new Error("Missing required Worker secret: UK_AQ_GITHUB_WORKFLOW_DISPATCH_PAT");
   }
-
-  const repoParts = job.github_repo.split("/");
-
-  if (repoParts.length !== 2 || !repoParts[0] || !repoParts[1]) {
-    throw new Error(
-      `Invalid github_repo ${JSON.stringify(job.github_repo)}; expected owner/repo`,
-    );
+  const [owner, repo, extra] = job.github_repo.split("/");
+  if (!owner || !repo || extra !== undefined) {
+    throw new Error("Invalid github_repo; expected owner/repo");
   }
-
-  const [owner, repo] = repoParts;
-
-  const url =
-    `https://api.github.com/repos/${encodeURIComponent(owner)}` +
-    `/${encodeURIComponent(repo)}` +
-    `/actions/workflows/${encodeURIComponent(job.github_workflow_file)}` +
-    `/dispatches`;
-	
-  const response = await fetch(url, {
-    method: "POST",
+  return {
+    url: `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`
+      + `/actions/workflows/${encodeURIComponent(job.github_workflow_file)}`,
     headers: {
       Authorization: `Bearer ${token}`,
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
-      "Content-Type": "application/json",
       "User-Agent": GITHUB_USER_AGENT,
     },
-    body: JSON.stringify({
-      ref: job.github_ref,
-      inputs: job.github_inputs,
-    }),
+    token,
+  };
+}
+
+async function dispatchGitHubWorkflow(job, env, schedulerDueAt) {
+  const { url, headers, token } = await githubWorkflowRequest(job, env);
+  const inputs = schedulerDueAt ? { ...job.github_inputs, [SLOT_INPUT]: schedulerDueAt } : job.github_inputs;
+  const response = await fetch(`${url}/dispatches`, {
+    method: "POST",
+    headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ ref: job.github_ref, inputs }),
   });
 
   if (response.status === 204) {
@@ -711,7 +682,7 @@ async function dispatchGitHubWorkflow(job, env) {
     };
   }
 
-  const responsePreview = truncatePreview(await response.text());
+  const responsePreview = truncatePreview((await response.text()).split(token).join("[REDACTED]"));
   return {
     ok: false,
     response_status: response.status,
@@ -764,9 +735,9 @@ async function dispatchCloudRun(job, env) {
       };
 }
 
-async function dispatchTarget(job, env) {
+async function dispatchTarget(job, env, schedulerDueAt) {
   if (job.target_type === "github_workflow") {
-    return dispatchGitHubWorkflow(job, env);
+    return dispatchGitHubWorkflow(job, env, schedulerDueAt);
   }
   if (job.target_type === "cloud_run") {
     return dispatchCloudRun(job, env);
@@ -823,9 +794,9 @@ function addMillisecondsToIso(isoTimestamp, milliseconds) {
   return nowIso(timestampMs + milliseconds);
 }
 
-async function dispatchTargetSafely(job, env) {
+async function dispatchTargetSafely(job, env, schedulerDueAt) {
   try {
-    return { result: await dispatchTarget(job, env) };
+    return { result: await dispatchTarget(job, env, schedulerDueAt) };
   } catch (error) {
     return {
       error,
@@ -851,9 +822,9 @@ async function persistLiveDispatchOutcome(store, job, dispatchId, dueAt, context
     response_preview: result.response_preview ?? null,
   };
   if (nodesOnly) {
-    await store.finishBlondonNodesResponse(dispatchId, patch);
+    await store.finishBlondonNodesResponse(dispatchId, patch, context);
   } else {
-    await store.updateDispatch(dispatchId, patch);
+    await store.updateDispatch(dispatchId, patch, context);
   }
 
   logJson(WORKER_NAME, dispatchError ? "scheduler_dispatch_failed" : "scheduler_dispatch_result", {
@@ -887,7 +858,7 @@ async function dispatchBlondonNodes(store, dispatch, env, context) {
     dispatch_status: "waiting_response",
     next_reconcile_at: addMillisecondsToIso(claimedAt, BLONDON_NODES_RECONCILE_AFTER_MS[0]),
     reconcile_stage: 1,
-  });
+  }, context);
   logJson(WORKER_NAME, "scheduler_dispatch_waiting_response", {
     scheduler_name: SCHEDULER_NAME,
     scheduler_run_id: context.scheduler_run_id ?? null,
@@ -906,11 +877,17 @@ async function dispatchBlondonNodes(store, dispatch, env, context) {
     reason: eventualOutcome.result.reason ?? "proxy_timeout",
     response_status: eventualOutcome.result.response_status ?? null,
     response_preview: eventualOutcome.result.response_preview ?? null,
-  });
+  }, context);
   return { jobs_dispatched: 0, jobs_failed: 0 };
 }
 
 async function dispatchClaimedLiveJob(store, dispatch, env, context) {
+  if (dispatch.retry_slot) {
+    const status = await dispatchInitialGitHubAttempt(
+      store, { ...dispatch.retry_slot, id: dispatch.dispatch_id }, dispatch.job, env, context, githubWorkflowRequest,
+    );
+    return { jobs_dispatched: status === "dispatched" ? 1 : 0, jobs_failed: status === "failed" ? 1 : 0 };
+  }
   if (dispatch.job.job_key === BLONDON_NODES_JOB_KEY) {
     return dispatchBlondonNodes(store, dispatch, env, context);
   }
@@ -921,7 +898,7 @@ async function dispatchClaimedLiveJob(store, dispatch, env, context) {
     dispatch.dispatch_id,
     dispatch.due_at,
     context,
-    await dispatchTargetSafely(dispatch.job, env),
+    await dispatchTargetSafely(dispatch.job, env, dispatch.scheduler_due_at),
   );
 }
 
@@ -977,8 +954,10 @@ async function reconcileBlondonNodesDispatches(store, env, nowMs, context) {
   if (typeof store.listDueBlondonNodesReconciliations !== "function") {
     return;
   }
-  const dueDispatches = await store.listDueBlondonNodesReconciliations(nowIso(nowMs));
+  const dueDispatches = await store.listDueBlondonNodesReconciliations(nowIso(nowMs), context);
   for (const dispatch of dueDispatches) {
+    const expected = { dispatch_status: "waiting_response", reconcile_stage: dispatch.reconcile_stage };
+    const slotContext = { ...context, job_key: BLONDON_NODES_JOB_KEY, due_at: dispatch.due_at };
     const stage = Number(dispatch.reconcile_stage || 1);
     const finalStage = stage >= BLONDON_NODES_RECONCILE_AFTER_MS.length;
     let status;
@@ -1000,7 +979,7 @@ async function reconcileBlondonNodesDispatches(store, env, nowMs, context) {
         reconcile_stage: null,
         ingest_status: ingestStatus,
         reason: status.last_run_message ?? null,
-      });
+      }, slotContext, expected);
       continue;
     }
     if (finalStage) {
@@ -1010,7 +989,7 @@ async function reconcileBlondonNodesDispatches(store, env, nowMs, context) {
         reconcile_stage: null,
         ingest_status: "unconfirmed",
         reason,
-      });
+      }, slotContext, expected);
       continue;
     }
     await store.updateDispatch(dispatch.id, {
@@ -1020,11 +999,25 @@ async function reconcileBlondonNodesDispatches(store, env, nowMs, context) {
       ),
       reconcile_stage: stage + 1,
       reason,
-    });
+    }, slotContext, expected);
   }
 }
 
-export async function dispatchDueJobsForWindow(store, jobs, env, windowStartMs, windowEndMs, context = {}) {
+function logSchedulerOperationFailure(error, context, phase) {
+  const failure = {
+    phase,
+    error_class: error?.error_class ?? "scheduler_operation_failed",
+    ...(context.job_key && { job_key: context.job_key }),
+    ...(context.due_at && { due_at: context.due_at }),
+    ...(error?.error_reference && { error_reference: error.error_reference }),
+  };
+  logJson(WORKER_NAME, "scheduler_operation_failed", { ...context, ...failure });
+  return failure;
+}
+
+export async function dispatchDueJobsForWindow(
+  store, jobs, env, windowStartMs, windowEndMs, context = {}, failures = [],
+) {
   const summary = {
     jobs_checked: 0,
     jobs_due: 0,
@@ -1038,8 +1031,10 @@ export async function dispatchDueJobsForWindow(store, jobs, env, windowStartMs, 
     summary.jobs_checked += 1;
 
     let job;
+    let retryGeneration;
     try {
       job = parseSchedulerJobRow(rawJob);
+      retryGeneration = githubRetryPolicy(job);
     } catch (error) {
       summary.jobs_failed += 1;
       const message = error instanceof Error ? error.message : String(error);
@@ -1088,62 +1083,77 @@ export async function dispatchDueJobsForWindow(store, jobs, env, windowStartMs, 
 
     for (const dueAt of dueTimes) {
       const claimedAt = nowIso(Date.now());
-      const dispatchId = await store.claimDispatch({
-        job_key: job.job_key,
-        due_at: dueAt,
-        claimed_at: claimedAt,
-        target_type: job.target_type,
-        dry_run: job.dry_run,
-      });
-
-      if (!dispatchId) {
-        logJson(WORKER_NAME, "scheduler_dispatch_duplicate", {
-          scheduler_name: SCHEDULER_NAME,
-          scheduler_run_id: context.scheduler_run_id ?? null,
+      const slotContext = { scheduler_name: SCHEDULER_NAME, ...context, job_key: job.job_key, due_at: dueAt };
+      const retrySlot = retryGeneration && Date.parse(dueAt) + GITHUB_RETRY_WINDOW_MS > Date.parse(claimedAt)
+        ? initialGitHubRetrySlot(retryGeneration, dueAt, claimedAt) : null;
+      let phase = "claim_dispatch";
+      try {
+        const dispatchId = await store.claimDispatch({
           job_key: job.job_key,
-          target_type: job.target_type,
           due_at: dueAt,
-          dry_run: job.dry_run === 1,
-          dispatch_status: "skipped",
-          reason: "duplicate_claim",
-        });
-        continue;
-      }
-
-      summary.jobs_claimed += 1;
-
-      if (job.dry_run === 1) {
-        await store.updateDispatch(dispatchId, {
-          dispatched_at: nowIso(Date.now()),
-          dispatch_status: "dry_run",
-          reason: "dry_run_enabled",
-          response_status: null,
-          response_preview: null,
-        });
-        logJson(WORKER_NAME, "scheduler_dispatch_dry_run", {
-          scheduler_name: SCHEDULER_NAME,
-          scheduler_run_id: context.scheduler_run_id ?? null,
-          job_key: job.job_key,
+          claimed_at: claimedAt,
           target_type: job.target_type,
-          due_at: dueAt,
-          dry_run: true,
-          dispatch_status: "dry_run",
-          reason: "dry_run_enabled",
-        });
-        continue;
-      }
+          dry_run: job.dry_run,
+        }, slotContext, retrySlot);
 
-      claimedLiveDispatches.push({
-        dispatch_id: dispatchId,
-        due_at: dueAt,
-        job,
-        claimed_at: claimedAt,
-      });
+        if (!dispatchId) {
+          logJson(WORKER_NAME, "scheduler_dispatch_duplicate", {
+            scheduler_name: SCHEDULER_NAME,
+            scheduler_run_id: context.scheduler_run_id ?? null,
+            job_key: job.job_key,
+            target_type: job.target_type,
+            due_at: dueAt,
+            dry_run: job.dry_run === 1,
+            dispatch_status: "skipped",
+            reason: "duplicate_claim",
+          });
+          continue;
+        }
+
+        summary.jobs_claimed += 1;
+
+        if (job.dry_run === 1) {
+          phase = "write_dry_run";
+          await store.updateDispatch(dispatchId, {
+            dispatched_at: nowIso(Date.now()),
+            dispatch_status: "dry_run",
+            reason: "dry_run_enabled",
+            response_status: null,
+            response_preview: null,
+          }, slotContext);
+          logJson(WORKER_NAME, "scheduler_dispatch_dry_run", {
+            scheduler_name: SCHEDULER_NAME,
+            scheduler_run_id: context.scheduler_run_id ?? null,
+            job_key: job.job_key,
+            target_type: job.target_type,
+            due_at: dueAt,
+            dry_run: true,
+            dispatch_status: "dry_run",
+            reason: "dry_run_enabled",
+          });
+          continue;
+        }
+
+        claimedLiveDispatches.push({
+          dispatch_id: dispatchId,
+          due_at: dueAt,
+          job,
+          claimed_at: claimedAt,
+          retry_slot: retrySlot,
+          // A late coalesced original still runs once through the ordinary POST path.
+          scheduler_due_at: retryGeneration ? dueAt : undefined,
+        });
+      } catch (error) {
+        summary.jobs_failed += 1;
+        failures.push(logSchedulerOperationFailure(error, slotContext, phase));
+      }
     }
   }
 
   const dispatchResults = await Promise.allSettled(
-    claimedLiveDispatches.map((dispatch) => dispatchClaimedLiveJob(store, dispatch, env, context)),
+    claimedLiveDispatches.map((dispatch) => dispatchClaimedLiveJob(store, dispatch, env, {
+      scheduler_name: SCHEDULER_NAME, ...context, job_key: dispatch.job.job_key, due_at: dispatch.due_at,
+    })),
   );
 
   for (let index = 0; index < dispatchResults.length; index += 1) {
@@ -1156,22 +1166,59 @@ export async function dispatchDueJobsForWindow(store, jobs, env, windowStartMs, 
 
     summary.jobs_failed += 1;
     const dispatch = claimedLiveDispatches[index];
-    const message = dispatchResult.reason instanceof Error
-      ? dispatchResult.reason.message
-      : String(dispatchResult.reason);
-    logJson(WORKER_NAME, "scheduler_dispatch_failed", {
-      scheduler_name: SCHEDULER_NAME,
-      scheduler_run_id: context.scheduler_run_id ?? null,
-      job_key: dispatch.job.job_key,
-      target_type: dispatch.job.target_type,
-      due_at: dispatch.due_at,
-      dry_run: false,
-      dispatch_status: "failed",
-      reason: message,
-    });
+    failures.push(logSchedulerOperationFailure(dispatchResult.reason, {
+      ...context, job_key: dispatch.job.job_key, due_at: dispatch.due_at,
+    }, "persist_dispatch"));
   }
 
   return summary;
+}
+
+async function retryGitHubDispatches(store, jobs, env, context) {
+  let slots;
+  try {
+    slots = await store.listGitHubRetrySlots(nowIso(), context);
+  } catch (error) {
+    logSchedulerOperationFailure(error, context, "list_github_retries");
+    return;
+  }
+  for (const slot of slots) {
+    const slotContext = { ...context, job_key: slot.job_key, due_at: slot.due_at };
+    let submitted = false;
+    try {
+      const rawJob = jobs.find((row) => row.job_key === slot.job_key);
+      let job;
+      try {
+        if (rawJob) {
+          const configuredJob = parseSchedulerJobRow(rawJob);
+          if (githubRetryPolicy(configuredJob)) job = configuredJob;
+        }
+      } catch {
+        logSchedulerOperationFailure({ error_class: "invalid_job" }, slotContext, "evaluate_github_retry_policy");
+      }
+      const { patch, submit } = await processGitHubRetrySlot(
+        store, slot, job, env, slotContext, githubWorkflowRequest,
+      );
+      if (submit) {
+        submitted = true;
+        await submit();
+        return;
+      }
+      if (patch && await store.updateGitHubRetry(slot, patch, slotContext)) {
+        logJson(WORKER_NAME, "scheduler_github_retry_decision", {
+          ...slotContext,
+          dispatch_id: slot.id,
+          disposition: patch.retry_state ?? slot.retry_state,
+          reason: patch.retry_reason,
+          next_eligible_at: patch.retry_next_at,
+          github_run_id: patch.retry_github_run_id ?? null,
+        });
+      }
+    } catch (error) {
+      logSchedulerOperationFailure(error, slotContext, "github_retry");
+      if (submitted) return;
+    }
+  }
 }
 
 export async function runScheduler(
@@ -1257,95 +1304,61 @@ export async function runScheduler(
     evaluation_window_end: minuteSlot,
   });
 
+  const context = {
+    scheduler_name: schedulerName, scheduler_run_id: runId, minute_slot: minuteSlot,
+    trigger_source: normalizedTriggerSource,
+  };
+  const evaluationWindow = {
+    previous_run_started_at: previousRunStartedAt,
+    evaluation_window_start: evaluationWindowStart,
+    evaluation_window_end: minuteSlot,
+  };
+  const failures = [];
+  let summary = { jobs_checked: 0, jobs_due: 0, jobs_claimed: 0, jobs_dispatched: 0, jobs_failed: 0 };
+  let fatal;
   try {
-    await reconcileBlondonNodesDispatches(store, env, startedAtMs, { scheduler_run_id: runId });
-    const jobs = await store.listEnabledJobs();
-    const summary = await dispatchDueJobsForWindow(
-      store,
-      jobs,
-      env,
-      evaluationWindowStartMs,
-      minuteSlotMs,
-      { scheduler_run_id: runId },
-    );
-
-    await store.finishRun(runId, {
-      status: "finished",
-      finished_at: nowIso(Date.now()),
-      previous_run_started_at: previousRunStartedAt,
-      evaluation_window_start: evaluationWindowStart,
-      evaluation_window_end: minuteSlot,
-      jobs_checked: summary.jobs_checked,
-      jobs_due: summary.jobs_due,
-      jobs_claimed: summary.jobs_claimed,
-      jobs_dispatched: summary.jobs_dispatched,
-      jobs_failed: summary.jobs_failed,
-      error_message: null,
-    });
-
-    logJson(WORKER_NAME, "scheduler_run_finished", {
-      scheduler_name: schedulerName,
-      scheduler_run_id: runId,
-      status: "finished",
-      minute_slot: minuteSlot,
-      trigger_source: normalizedTriggerSource,
-      previous_run_started_at: previousRunStartedAt,
-      evaluation_window_start: evaluationWindowStart,
-      evaluation_window_end: minuteSlot,
-      jobs_checked: summary.jobs_checked,
-      jobs_due: summary.jobs_due,
-      jobs_claimed: summary.jobs_claimed,
-      jobs_dispatched: summary.jobs_dispatched,
-      jobs_failed: summary.jobs_failed,
-    });
-
-    return {
-      scheduler_run_id: runId,
-      scheduler_name: schedulerName,
-      started_at: startedAt,
-      minute_slot: minuteSlot,
-      trigger_source: normalizedTriggerSource,
-      previous_run_started_at: previousRunStartedAt,
-      evaluation_window_start: evaluationWindowStart,
-      evaluation_window_end: minuteSlot,
-      ...summary,
-      run_status: "finished",
-      status: "triggered",
-    };
+    await reconcileBlondonNodesDispatches(store, env, startedAtMs, context);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    try {
-      await store.finishRun(runId, {
-        status: "failed",
-        finished_at: nowIso(Date.now()),
-        previous_run_started_at: previousRunStartedAt,
-        evaluation_window_start: evaluationWindowStart,
-        evaluation_window_end: minuteSlot,
-        jobs_checked: 0,
-        jobs_due: 0,
-        jobs_claimed: 0,
-        jobs_dispatched: 0,
-        jobs_failed: 0,
-        error_message: truncatePreview(message, RESPONSE_PREVIEW_LIMIT),
-      });
-    } catch {
-      // Best effort: the run row may already be unavailable if the store failed.
-    }
+    failures.push(logSchedulerOperationFailure(error, { ...context, job_key: BLONDON_NODES_JOB_KEY },
+      "reconcile_nodes_response"));
+  }
+  try {
+    const jobs = await store.listEnabledJobs(context);
+    summary = await dispatchDueJobsForWindow(
+      store, jobs, env, evaluationWindowStartMs, minuteSlotMs, context, failures,
+    );
+    await retryGitHubDispatches(store, jobs, env, context);
+  } catch (error) {
+    fatal = error;
+    failures.push(logSchedulerOperationFailure(error, context, "evaluate_minute"));
+  }
 
-    logJson(WORKER_NAME, "scheduler_run_failed", {
-      scheduler_name: schedulerName,
-      scheduler_run_id: runId,
-      status: "failed",
-      minute_slot: minuteSlot,
-      trigger_source: normalizedTriggerSource,
-      previous_run_started_at: previousRunStartedAt,
-      evaluation_window_start: evaluationWindowStart,
-      evaluation_window_end: minuteSlot,
-      reason: message,
-    });
-
+  const status = failures.length ? "failed" : "finished";
+  const errorMessage = failures.length
+    ? JSON.stringify({ total: failures.length, failures: failures.slice(0, 8) }) : null;
+  try {
+    await store.finishRun(runId, {
+      ...evaluationWindow,
+      ...summary,
+      status,
+      finished_at: nowIso(),
+      error_message: errorMessage,
+    }, context);
+  } catch (error) {
+    // Preserve an unconfirmed terminal write for reconciliation. A second terminal
+    // update must never overwrite a receipt which already committed.
+    logSchedulerOperationFailure(error, context, "finish_run");
     throw error;
   }
+
+  logJson(WORKER_NAME, `scheduler_run_${status}`, {
+    ...context, ...evaluationWindow, ...summary, status,
+  });
+  if (fatal) throw fatal;
+  return {
+    ...context, ...evaluationWindow, ...summary, started_at: startedAt,
+    run_status: status, status: "triggered",
+  };
 }
 
 function getSchedulerStoreFromEnv(env) {
