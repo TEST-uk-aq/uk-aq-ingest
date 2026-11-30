@@ -16,6 +16,9 @@ DEFAULT_CONFIG_VERSION = 1
 DEFAULT_SCHEDULER_NAME = "uk-aq-cron-scheduler-ingest"
 DEFAULT_TIMEZONE = "UTC"
 DEFAULT_GITHUB_REF = "main"
+RETRY_JOB_KEY = "uk_uk_aq_stations_daily"
+RETRY_WORKFLOW_FILE = "uk_aq_stations_daily.yml"
+SCHEDULER_SLOT_INPUT = "scheduler_due_at"
 DEFAULT_CLOUD_RUN_METHOD = "POST"
 DEPLOYMENT_PENDING_CLOUD_RUN_URL = "https://deployment-pending.invalid/run"
 
@@ -60,6 +63,7 @@ SQL_COLUMNS = [
     "cloud_run_body_json",
     "dry_run",
     "notes",
+    "github_dispatch_retry_enabled",
 ]
 
 
@@ -233,6 +237,7 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
         "cloud_run_body",
         "dry_run",
         "notes",
+        "github_dispatch_retry_enabled",
     }
     unknown_keys = sorted(set(raw_job) - allowed_keys)
     if unknown_keys:
@@ -248,6 +253,13 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
     timezone = require_timezone(raw_job.get("timezone"))
     dry_run = require_bool(raw_job.get("dry_run"), f"scheduler_jobs.dry_run for {job_key}")
     notes = optional_string(raw_job.get("notes"))
+
+    retry_enabled = require_bool(
+        raw_job.get("github_dispatch_retry_enabled", False),
+        f"scheduler_jobs.github_dispatch_retry_enabled for {job_key}",
+    )
+    if retry_enabled and (job_key != RETRY_JOB_KEY or target_type != "github_workflow"):
+        raise JobsConfigError(f"GitHub dispatch retries are unavailable for {job_key}")
 
     job = {
         "job_key": trim_text(job_key),
@@ -266,6 +278,7 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
         "cloud_run_body_json": None,
         "dry_run": dry_run,
         "notes": notes,
+        "github_dispatch_retry_enabled": retry_enabled,
         "cloud_run_url_managed_by_deploy": False,
     }
 
@@ -294,6 +307,10 @@ def validate_job(job_key: str, raw_job: Any) -> dict[str, Any]:
             raw_job.get("github_inputs"),
             f"scheduler_jobs.github_inputs for {job_key}",
         )
+        if retry_enabled and job["github_workflow_file"] != RETRY_WORKFLOW_FILE:
+            raise JobsConfigError(f"GitHub dispatch retries require {RETRY_WORKFLOW_FILE} for {job_key}")
+        if job_key == RETRY_JOB_KEY and SCHEDULER_SLOT_INPUT in (raw_job.get("github_inputs") or {}):
+            raise JobsConfigError(f"GitHub input {SCHEDULER_SLOT_INPUT} is reserved for the scheduler")
     else:
         forbidden = {"github_repo", "github_workflow_file", "github_ref", "github_inputs"} & set(raw_job)
         if forbidden:
@@ -374,14 +391,22 @@ def sql_literal(value: Any) -> str:
 
 
 def render_upsert_statement(job: dict[str, Any]) -> str:
-    columns = SQL_COLUMNS + ["updated_at"]
-    values = [job[column] for column in SQL_COLUMNS] + [SqlExpression("current_timestamp")]
+    columns = SQL_COLUMNS + ["github_dispatch_retry_generation", "updated_at"]
+    generation = SqlExpression("lower(hex(randomblob(16)))") if job["github_dispatch_retry_enabled"] else None
+    values = [job[column] for column in SQL_COLUMNS] + [generation, SqlExpression("current_timestamp")]
     insert_values = ",\n  ".join(sql_literal(value) for value in values)
 
     cloud_run_url_update = (
         "  cloud_run_url = scheduler_jobs.cloud_run_url"
         if job.get("cloud_run_url_managed_by_deploy")
         else "  cloud_run_url = excluded.cloud_run_url"
+    )
+    target_config = (
+        "enabled", "dry_run", "target_type", "cron_expr", "timezone", "github_repo",
+        "github_workflow_file", "github_ref", "github_inputs_json",
+    )
+    same_target_config = " and ".join(
+        f"scheduler_jobs.{column} is excluded.{column}" for column in target_config
     )
     update_lines = [
         "  enabled = excluded.enabled",
@@ -398,6 +423,12 @@ def render_upsert_statement(job: dict[str, Any]) -> str:
         "  cloud_run_body_json = excluded.cloud_run_body_json",
         "  dry_run = excluded.dry_run",
         "  notes = excluded.notes",
+        "  github_dispatch_retry_enabled = excluded.github_dispatch_retry_enabled",
+        "  github_dispatch_retry_generation = case when excluded.github_dispatch_retry_enabled = 1"
+        " and scheduler_jobs.github_dispatch_retry_enabled = 1"
+        " and scheduler_jobs.github_dispatch_retry_generation is not null and "
+        + same_target_config
+        + " then scheduler_jobs.github_dispatch_retry_generation else excluded.github_dispatch_retry_generation end",
         "  updated_at = current_timestamp",
     ]
 

@@ -9,7 +9,6 @@ on:
       - "cloudflare/scheduler/*.js"
       - "cloudflare/scheduler/*.cjs"
       - "cloudflare/scheduler/wrangler.toml"
-      - "cloudflare/scheduler/migrations/**"
       - "cloudflare/scheduler/seeds/**"
       - ".github/workflows/uk_aq_cloudflare_scheduler_ingest_deploy.yml"
   workflow_dispatch:
@@ -65,12 +64,11 @@ jobs:
           set -euo pipefail
           for path in \
             cloudflare/scheduler/worker.mjs \
+            cloudflare/scheduler/d1.mjs \
+            cloudflare/scheduler/github_retries.mjs \
             cloudflare/scheduler/shared.mjs \
             cloudflare/scheduler/wrangler.toml \
             cloudflare/scheduler/README.md \
-            cloudflare/scheduler/migrations/0001_scheduler_schema.sql \
-            cloudflare/scheduler/migrations/0002_blondon_nodes_staged_response.sql \
-            cloudflare/scheduler/migrations/0003_scheduler_minute_slot_claim.sql \
             cloudflare/scheduler/seeds/0001_cloud_run_jobs.sql
           do
             if [ ! -f "${path}" ]; then
@@ -102,11 +100,16 @@ jobs:
               raise SystemExit("Missing D1 database name uk_aq_cron_scheduler_ingest_db")
           PY
 
-      - name: Apply scheduler D1 migrations
+      - name: Verify scheduler D1 schema prerequisites
         working-directory: cloudflare/scheduler
         run: |
           set -euo pipefail
-          npx --yes wrangler@4.121.0 d1 migrations apply uk_aq_cron_scheduler_ingest_db --remote
+          npx --yes wrangler@4.121.0 d1 execute uk_aq_cron_scheduler_ingest_db --remote \
+            --command "select github_dispatch_retry_enabled, github_dispatch_retry_generation from scheduler_jobs limit 0;
+            select minute_slot, claim_token, evaluation_window_end from scheduler_runs limit 0;
+            select next_reconcile_at, reconcile_stage, ingest_status, claim_token, retry_generation, retry_state,
+                   retry_deadline_at, retry_next_at, retry_write_token, retry_attempts_json, retry_reason,
+                   retry_github_run_id from scheduler_dispatches limit 0;"
 
       - name: Deploy worker
         uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0
