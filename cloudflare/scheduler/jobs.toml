@@ -12,7 +12,7 @@ github_repo = "TEST-uk-aq/uk-aq-ingest"
 github_workflow_file = "uk_aq_stations_daily.yml"
 github_ref = "main"
 dry_run = false
-github_dispatch_retry_enabled = false
+github_dispatch_retry_enabled = true
 notes = "UK-AQ Stations Daily Sync"
 
 [jobs.uk_aq_blondon_communities]
