@@ -11,6 +11,51 @@ const RESPONSE_BODY_LIMIT = 4_096;
 export const SLOT_INPUT = "scheduler_due_at";
 const TRANSIENT_STATUSES = new Set([500, 502, 503, 504]);
 
+function githubRequestErrorClass(error, signal) {
+  if (signal.aborted || error?.name === "TimeoutError" || error?.name === "AbortError") {
+    return "timeout_or_abort";
+  }
+  return error?.name === "NotSupportedError" ? "request_configuration" : "transport_failure";
+}
+
+export async function fetchGitHubRequest(url, options, timeoutMs) {
+  let signal;
+  let request;
+  try {
+    signal = AbortSignal.timeout(timeoutMs);
+    // Workers at our compatibility date support manual mode without a flag.
+    request = new Request(url, { ...options, signal, redirect: "manual" });
+  } catch {
+    return { errorClass: "request_configuration" };
+  }
+  try {
+    return { response: await fetch(request), signal };
+  } catch (error) {
+    return { errorClass: githubRequestErrorClass(error, signal) };
+  }
+}
+
+export function isGitHubRedirect(response) {
+  return response.status >= 300 && response.status < 400;
+}
+
+export async function readGitHubHistory(response, signal) {
+  try {
+    return { history: await response.json() };
+  } catch (error) {
+    return { errorClass: error?.name === "SyntaxError" && !signal.aborted
+      ? "invalid_history" : githubRequestErrorClass(error, signal) };
+  }
+}
+
+export function logGitHubRequestFailure(context, phase, errorClass, reason, responseStatus = null) {
+  const { scheduler_name, scheduler_run_id, minute_slot, job_key, due_at, dispatch_id, attempt } = context;
+  logJson(scheduler_name, "scheduler_github_request_failure", {
+    scheduler_run_id, minute_slot, job_key, due_at, dispatch_id, attempt,
+    phase, error_class: errorClass, reason, response_status: responseStatus,
+  });
+}
+
 export function githubRetryPolicy(job) {
   if (!job.github_dispatch_retry_enabled) return null;
   if (job.github_dispatch_retry_enabled !== 1
@@ -113,28 +158,35 @@ async function submitGitHubAttempt(request, job, slot, { original = false } = {}
   if (!original && slot.retry_deadline_at <= submittedAt) {
     return { classification: "deadline_before_submission" };
   }
-  let response;
-  try {
-    response = await fetch(`${request.url}/dispatches`, {
-      method: "POST",
-      headers: { ...request.headers, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        ref: job.github_ref,
-        inputs: { ...job.github_inputs, [SLOT_INPUT]: slot.due_at },
-      }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      redirect: "error",
-    });
-  } catch (error) {
+  const { response, errorClass } = await fetchGitHubRequest(`${request.url}/dispatches`, {
+    method: "POST",
+    headers: { ...request.headers, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ref: job.github_ref,
+      inputs: { ...job.github_inputs, [SLOT_INPUT]: slot.due_at },
+    }),
+  }, REQUEST_TIMEOUT_MS);
+  if (errorClass) {
     return {
       submitted_at: submittedAt,
-      classification: error?.name === "TimeoutError" || error?.name === "AbortError"
+      classification: errorClass === "timeout_or_abort"
         ? "submission_timeout" : "submission_response_unavailable",
+      error_class: errorClass,
       uncertain: true,
       retryable: true,
     };
   }
 
+  if (isGitHubRedirect(response)) {
+    return {
+      submitted_at: submittedAt,
+      response_status: response.status,
+      classification: "http_submission_outcome_unknown",
+      error_class: "unexpected_redirect",
+      uncertain: true,
+      retryable: false,
+    };
+  }
   if (response.status === 204) {
     return { submitted_at: submittedAt, classification: "accepted", response_status: 204 };
   }
@@ -152,6 +204,10 @@ function closedRetry(attempts, reason) {
 
 async function recordGitHubAttempt(store, slot, attempts, result, context) {
   const attempt = attempts.at(-1);
+  if (result.error_class) {
+    logGitHubRequestFailure({ ...context, dispatch_id: slot.id, attempt: attempt.attempt },
+      "dispatch_post", result.error_class, result.classification, result.response_status);
+  }
   const nowMs = Date.now();
   const submittedMs = Date.parse(result.submitted_at);
   const dueMs = Date.parse(slot.due_at);
@@ -232,7 +288,7 @@ async function prepareRequest(githubWorkflowRequest, job, env) {
 export async function dispatchInitialGitHubAttempt(store, slot, job, env, context, githubWorkflowRequest) {
   const request = await prepareRequest(githubWorkflowRequest, job, env);
   const result = request ? await submitGitHubAttempt(request, job, slot, { original: true })
-    : { classification: "dispatch_configuration_invalid_or_unavailable" };
+    : { classification: "dispatch_configuration_invalid_or_unavailable", error_class: "request_configuration" };
   return recordGitHubAttempt(store, slot, JSON.parse(slot.retry_attempts_json), result, context);
 }
 
@@ -240,54 +296,60 @@ async function recentGitHubHistory(request, dueAt) {
   const dueMs = Date.parse(dueAt);
   const start = nowIso(dueMs - HISTORY_LOOKBACK_MS).replace(".000Z", "Z");
   const query = new URLSearchParams({ created: `>=${start}`, per_page: String(HISTORY_LIMIT) });
-  try {
-    // Deliberately omit branch, event and status filters.
-    const response = await fetch(`${request.url}/runs?${query}`, {
-      headers: request.headers,
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      redirect: "error",
-    });
-    if (!response.ok) {
-      const message = await githubResponseMessage(response);
-      return {
-        reason: `history_http_${response.status}`,
-        defer_until: rateLimitDelay(response, Date.now(), isRateLimited(response, message)),
-      };
-    }
-    const history = await response.json();
-    const runs = history?.workflow_runs;
-    if (!Array.isArray(runs) || runs.length > HISTORY_LIMIT
-        || !Number.isSafeInteger(history.total_count) || history.total_count < runs.length) {
-      return { reason: "history_inconclusive" };
-    }
+  // Deliberately omit branch, event and status filters.
+  const { response, signal, errorClass } = await fetchGitHubRequest(`${request.url}/runs?${query}`,
+    { headers: request.headers }, REQUEST_TIMEOUT_MS);
+  if (errorClass) return { reason: "history_unavailable", errorClass };
 
-    const title = `UK-AQ Stations Daily Sync · ${dueAt}`;
-    const coverageStart = dueMs - COVERAGE_LOOKBACK_MS;
-    let plausibleRun;
-    let inconclusive = false;
-    for (const run of runs) {
-      const createdMs = Date.parse(run?.created_at);
-      const updatedMs = Date.parse(run?.updated_at);
-      if (!Number.isSafeInteger(run?.id) || run.id <= 0 || !Number.isFinite(createdMs)
-          || !Number.isFinite(updatedMs) || typeof run.status !== "string") {
-        inconclusive = true;
-        continue;
-      }
-      if (run.display_title === title) {
-        return { reason: "matching_workflow_run", run_id: String(run.id) };
-      }
-      if (createdMs >= coverageStart || updatedMs >= coverageStart || run.status !== "completed") {
-        plausibleRun ??= run.id;
-      }
-    }
-    if (plausibleRun) return { reason: "plausible_covering_workflow_run", run_id: String(plausibleRun) };
-    if (inconclusive || runs.length !== history.total_count || response.headers.has("link")) {
-      return { reason: "history_inconclusive" };
-    }
-    return {};
-  } catch {
-    return { reason: "history_unavailable" };
+  const responseStatus = response.status;
+  if (isGitHubRedirect(response)) {
+    return { reason: `history_http_${responseStatus}`, errorClass: "unexpected_redirect", responseStatus };
   }
+  if (!response.ok) {
+    const message = await githubResponseMessage(response);
+    return {
+      reason: `history_http_${responseStatus}`,
+      errorClass: "history_http_failure",
+      responseStatus,
+      defer_until: rateLimitDelay(response, Date.now(), isRateLimited(response, message)),
+    };
+  }
+  const { history, errorClass: readError } = await readGitHubHistory(response, signal);
+  if (readError) {
+    const reason = readError === "invalid_history" ? "history_inconclusive" : "history_unavailable";
+    return { reason, errorClass: readError, responseStatus };
+  }
+  const invalidHistory = { reason: "history_inconclusive", errorClass: "invalid_history", responseStatus };
+  const runs = history?.workflow_runs;
+  if (!Array.isArray(runs) || runs.length > HISTORY_LIMIT
+      || !Number.isSafeInteger(history.total_count) || history.total_count < runs.length) {
+    return invalidHistory;
+  }
+
+  const title = `UK-AQ Stations Daily Sync · ${dueAt}`;
+  const coverageStart = dueMs - COVERAGE_LOOKBACK_MS;
+  let plausibleRun;
+  let inconclusive = false;
+  for (const run of runs) {
+    const createdMs = typeof run?.created_at === "string" ? Date.parse(run.created_at) : NaN;
+    const updatedMs = typeof run?.updated_at === "string" ? Date.parse(run.updated_at) : NaN;
+    if (!Number.isSafeInteger(run?.id) || run.id <= 0 || !Number.isFinite(createdMs)
+        || !Number.isFinite(updatedMs) || typeof run.status !== "string") {
+      inconclusive = true;
+      continue;
+    }
+    if (run.display_title === title) {
+      return { reason: "matching_workflow_run", run_id: String(run.id) };
+    }
+    if (createdMs >= coverageStart || updatedMs >= coverageStart || run.status !== "completed") {
+      plausibleRun ??= run.id;
+    }
+  }
+  if (plausibleRun) return { reason: "plausible_covering_workflow_run", run_id: String(plausibleRun) };
+  if (inconclusive || runs.length !== history.total_count || response.headers.has("link")) {
+    return invalidHistory;
+  }
+  return {};
 }
 
 export async function processGitHubRetrySlot(store, slot, job, env, context, githubWorkflowRequest) {
@@ -306,8 +368,11 @@ export async function processGitHubRetrySlot(store, slot, job, env, context, git
   }
 
   const request = await prepareRequest(githubWorkflowRequest, job, env);
+  const requestContext = { ...context, dispatch_id: slot.id };
   if (!request) {
-    return { patch: closedRetry(attempts, "dispatch_configuration_invalid_or_unavailable") };
+    const reason = "dispatch_configuration_invalid_or_unavailable";
+    logGitHubRequestFailure(requestContext, "retry_history", "request_configuration", reason);
+    return { patch: closedRetry(attempts, reason) };
   }
 
   const history = await recentGitHubHistory(request, slot.due_at);
@@ -320,6 +385,7 @@ export async function processGitHubRetrySlot(store, slot, job, env, context, git
     } };
   }
   if (history.reason) {
+    logGitHubRequestFailure(requestContext, "retry_history", history.errorClass, history.reason, history.responseStatus);
     const next = nowIso(Math.min(Date.parse(slot.retry_deadline_at),
       Math.max(Date.now() + MINUTE_MS, history.defer_until ?? 0)));
     return { patch: next >= slot.retry_deadline_at
