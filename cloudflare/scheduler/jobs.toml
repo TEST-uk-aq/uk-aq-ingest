@@ -16,7 +16,7 @@ github_dispatch_retry_enabled = true
 notes = "UK-AQ Stations Daily Sync"
 
 [jobs.uk_aq_blondon_communities]
-enabled = true
+enabled = false
 cron_expr = "*/30 * * * *"
 target_type = "cloud_run"
 cloud_run_url_managed_by_deploy = true
@@ -25,7 +25,7 @@ dry_run = false
 notes = "Breathe London Communities ingest trigger"
 
 [jobs.uk_aq_blondon_nodes]
-enabled = true
+enabled = false
 cron_expr = "*/30 * * * *"
 target_type = "cloud_run"
 cloud_run_url_managed_by_deploy = true
@@ -55,7 +55,7 @@ dry_run = false
 notes = "Sensor.Community ingest trigger"
 
 [jobs.uk_aq_sos]
-enabled = true
+enabled = false
 cron_expr = "*/30 * * * *"
 target_type = "cloud_run"
 cloud_run_url_managed_by_deploy = true
@@ -64,7 +64,7 @@ dry_run = false
 notes = "UK-AIR SOS ingest trigger"
 
 [jobs.uk_aq_waqn]
-enabled = true
+enabled = false
 cron_expr = "*/30 * * * *"
 target_type = "cloud_run"
 cloud_run_url_managed_by_deploy = true
@@ -73,7 +73,7 @@ dry_run = false
 notes = "WAQN ingest trigger;"
 
 [jobs.uk_aq_saqn]
-enabled = true
+enabled = false
 cron_expr = "*/30 * * * *"
 target_type = "cloud_run"
 cloud_run_url_managed_by_deploy = true
@@ -82,7 +82,7 @@ dry_run = false
 notes = "SAQN ingest trigger;"
 
 [jobs.uk_aq_ni]
-enabled = true
+enabled = false
 cron_expr = "*/30 * * * *"
 target_type = "cloud_run"
 cloud_run_url_managed_by_deploy = true
