@@ -38,7 +38,7 @@ jobs:
       REGION: ${{ vars.GCP_REGION || 'europe-west2' }}
       REPO: ${{ vars.GCP_ARTIFACT_REPO || 'uk-aq' }}
       SERVICE_NAME: ${{ vars.GCP_BLONDON_COMMUNITIES_SERVICE_NAME || vars.GCP_BLONDON_COMMUNITIES_JOB_NAME || 'uk-aq-blondon-communities-ingest' }}
-      BLONDON_COMMUNITIES_SERVICE_ACCOUNT: ${{ vars.GCP_BLONDON_COMMUNITIES_SERVICE_ACCOUNT || vars.GCP_BLONDON_COMMUNITIES_JOB_SERVICE_ACCOUNT || '' }}
+      BLONDON_COMMUNITIES_SERVICE_ACCOUNT: ${{ vars.GCP_BLONDON_COMMUNITIES_SERVICE_ACCOUNT || '' }}
       RESOURCE_LABEL: uk-aq-blondon-communities-ingest-service
       SERVICE_TIMEOUT_SECONDS: ${{ vars.GCP_BLONDON_COMMUNITIES_SERVICE_TIMEOUT_SECONDS || vars.GCP_BLONDON_COMMUNITIES_JOB_TIMEOUT_SECONDS || '900' }}
       SERVICE_CPU: ${{ vars.GCP_BLONDON_COMMUNITIES_SERVICE_CPU || '0.25' }}
@@ -80,19 +80,11 @@ jobs:
       SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
       OBS_AQIDB_SECRET_KEY: ${{ secrets.OBS_AQIDB_SECRET_KEY }}
       BLONDON_COMMUNITIES_API_KEY: ${{ secrets.BLONDON_COMMUNITIES_API_KEY }}
-      SB_UK_AQ_CRON_SECRET: ${{ secrets.SB_UK_AQ_CRON_SECRET }}
-      DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
-      DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
-      DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
       UK_AQ_GCP_CLOUD_RUN_DATABASE_URL: ${{ secrets.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL }}
       SB_SECRET_KEY_SECRET_NAME: ${{ vars.SB_SECRET_KEY_SECRET_NAME || 'SB_SECRET_KEY' }}
       OBS_AQIDB_SECRET_KEY_SECRET_NAME: ${{ vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
       UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME || vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
       BLONDON_COMMUNITIES_API_KEY_SECRET_NAME: ${{ vars.BLONDON_COMMUNITIES_API_KEY_SECRET_NAME || 'BLONDON_COMMUNITIES_API_KEY' }}
-      SB_UK_AQ_CRON_SECRET_SECRET_NAME: ${{ vars.SB_UK_AQ_CRON_SECRET_SECRET_NAME || 'SB_UK_AQ_CRON_SECRET' }}
-      DROPBOX_APP_KEY_SECRET_NAME: ${{ vars.DROPBOX_APP_KEY_SECRET_NAME || 'DROPBOX_APP_KEY' }}
-      DROPBOX_APP_SECRET_SECRET_NAME: ${{ vars.DROPBOX_APP_SECRET_SECRET_NAME || 'DROPBOX_APP_SECRET' }}
-      DROPBOX_REFRESH_TOKEN_SECRET_NAME: ${{ vars.DROPBOX_REFRESH_TOKEN_SECRET_NAME || 'DROPBOX_REFRESH_TOKEN' }}
       UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME: ${{ vars.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME || 'UK_AQ_GCP_CLOUD_RUN_DATABASE_URL' }}
       GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
       GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
@@ -124,7 +116,7 @@ jobs:
           fi
           if [ -z "${BLONDON_COMMUNITIES_SERVICE_ACCOUNT:-}" ]; then
             echo "Missing required service account setting."
-            echo "Set repo variable: GCP_BLONDON_COMMUNITIES_SERVICE_ACCOUNT (or legacy GCP_BLONDON_COMMUNITIES_JOB_SERVICE_ACCOUNT)"
+            echo "Set repo variable: GCP_BLONDON_COMMUNITIES_SERVICE_ACCOUNT"
             exit 1
           fi
           if [[ "${BLONDON_COMMUNITIES_SERVICE_ACCOUNT}" == *"-compute@developer.gserviceaccount.com" ]]; then
@@ -238,6 +230,30 @@ jobs:
           gcloud config set project "${PROJECT_ID}"
           gcloud config set run/region "${REGION}"
 
+      - name: Preserve the serving Communities security bindings
+        id: restricted_bindings
+        run: |
+          set -euo pipefail
+          bindings="$(gcloud run services describe "${SERVICE_NAME}" --region "${REGION}" --format=json | python3 -c '
+          import json, os, re, sys
+          service = json.load(sys.stdin)
+          template = service["spec"]["template"]["spec"]
+          if template.get("serviceAccountName") != os.environ["BLONDON_COMMUNITIES_SERVICE_ACCOUNT"]:
+              raise SystemExit("Configured runtime identity differs from the restricted serving identity")
+          entries = {entry["name"]: entry for entry in template["containers"][0].get("env", [])}
+          bindings = []
+          for key in ("DROPBOX_APP_KEY", "DROPBOX_APP_SECRET", "DROPBOX_REFRESH_TOKEN"):
+              ref = entries.get(key, {}).get("valueFrom", {}).get("secretKeyRef", {})
+              name, version = ref.get("name", ""), str(ref.get("key", ""))
+              if not re.fullmatch(r"(?:projects/[A-Za-z0-9_-]+/secrets/)?[A-Za-z0-9_-]+", name) or not re.fullmatch(r"[A-Za-z0-9_-]+", version) or name.rsplit("/", 1)[-1] in {"DROPBOX_APP_KEY", "DROPBOX_APP_SECRET", "DROPBOX_REFRESH_TOKEN"}:
+                  raise SystemExit("Restricted Communities Dropbox binding is missing or points to a shared secret")
+              bindings.append(f"{key}={name}:{version}")
+          if len({entry.split("=", 1)[1].rsplit(":", 1)[0] for entry in bindings}) != 3:
+              raise SystemExit("Restricted Communities Dropbox bindings are not distinct")
+          print(",".join(bindings))
+          ')"
+          printf 'bindings=%s\n' "${bindings}" >> "${GITHUB_OUTPUT}"
+
       - name: Verify Artifact Registry repository exists
         run: |
           gcloud artifacts repositories describe "${REPO}" \
@@ -311,7 +327,6 @@ jobs:
           upsert_secret "${SB_SECRET_KEY_SECRET_NAME}" "${SB_SECRET_KEY}" 1
           upsert_secret "UK_AQ_EDGE_UPSTREAM_SECRET" "${UK_AQ_EDGE_UPSTREAM_SECRET}" 1
           upsert_secret "${BLONDON_COMMUNITIES_API_KEY_SECRET_NAME}" "${BLONDON_COMMUNITIES_API_KEY}" 1
-          upsert_secret "${SB_UK_AQ_CRON_SECRET_SECRET_NAME}" "${SB_UK_AQ_CRON_SECRET}" 0
           if [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "postgrest" ] ||
              [ "${BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT}" = "database" ]; then
             upsert_secret "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME}" "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL}" 1
@@ -330,12 +345,11 @@ jobs:
           else
             echo "Skipping service-egress metrics secret sync (metrics disabled)."
           fi
-          upsert_secret "${DROPBOX_APP_KEY_SECRET_NAME}" "${DROPBOX_APP_KEY}" 0
-          upsert_secret "${DROPBOX_APP_SECRET_SECRET_NAME}" "${DROPBOX_APP_SECRET}" 0
-          upsert_secret "${DROPBOX_REFRESH_TOKEN_SECRET_NAME}" "${DROPBOX_REFRESH_TOKEN}" 0
 
       - name: Build Cloud Run env and secret args
         id: cloudrun_args
+        env:
+          EXISTING_DROPBOX_BINDINGS: ${{ steps.restricted_bindings.outputs.bindings }}
         run: |
           set -euo pipefail
 
@@ -429,9 +443,6 @@ jobs:
           else
             echo "Skipping shared database secret binding (Communities reads and writes use postgrest)."
           fi
-          if [ -n "${SB_UK_AQ_CRON_SECRET:-}" ]; then
-            add_secret_binding "SB_UK_AQ_CRON_SECRET" "${SB_UK_AQ_CRON_SECRET_SECRET_NAME}" 0
-          fi
           if [ "${observs_mode}" = "direct" ]; then
             add_secret_binding "OBS_AQIDB_SECRET_KEY" "${OBS_AQIDB_SECRET_KEY_SECRET_NAME}" 1
           else
@@ -443,11 +454,13 @@ jobs:
           else
             echo "Skipping service-egress metrics secret binding (metrics disabled)."
           fi
-          if [ -n "${DROPBOX_APP_KEY:-}" ] && [ -n "${DROPBOX_APP_SECRET:-}" ] && [ -n "${DROPBOX_REFRESH_TOKEN:-}" ]; then
-            add_secret_binding "DROPBOX_APP_KEY" "${DROPBOX_APP_KEY_SECRET_NAME}" 0
-            add_secret_binding "DROPBOX_APP_SECRET" "${DROPBOX_APP_SECRET_SECRET_NAME}" 0
-            add_secret_binding "DROPBOX_REFRESH_TOKEN" "${DROPBOX_REFRESH_TOKEN_SECRET_NAME}" 0
+          # The preflight captured only the three restricted secret references.
+          IFS=, read -r -a dropbox_bindings <<< "${EXISTING_DROPBOX_BINDINGS}"
+          if [ "${#dropbox_bindings[@]}" -ne 3 ]; then
+            echo "Restricted Communities Dropbox bindings are incomplete." >&2
+            exit 1
           fi
+          secret_updates+=("${dropbox_bindings[@]}")
 
           env_file="${RUNNER_TEMP}/uk-aq-blondon-communities-env.yaml"
           : > "${env_file}"

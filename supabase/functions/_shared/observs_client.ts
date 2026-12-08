@@ -405,6 +405,35 @@ async function publishObservsRowsToPubsub(
     );
   }
 
+  const brokerUrl = Deno.env.get("UK_AQ_OBSERVS_PUBLISH_BROKER_URL");
+  const brokerSecret = Deno.env.get("UK_AQ_OBSERVS_PUBLISH_BROKER_SECRET");
+  if (brokerUrl || brokerSecret) {
+    if (!brokerUrl || !brokerSecret) {
+      throw new Error("Observs publication broker configuration is incomplete.");
+    }
+    let published = 0;
+    for (const chunk of chunkRows(preparedRows, Math.min(OBSERVS_PUBSUB_PUBLISH_BATCH_SIZE, 500))) {
+      const response = await fetch(brokerUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-uk-aq-broker-secret": brokerSecret,
+        },
+        body: JSON.stringify({ rows: chunk }),
+        redirect: "error",
+      });
+      if (!response.ok) {
+        throw new Error(`Observs publication broker failed (HTTP ${response.status}).`);
+      }
+      const result = await response.json();
+      if (!Number.isSafeInteger(result?.published) || result.published !== chunk.length) {
+        throw new Error("Observs publication broker returned an invalid count.");
+      }
+      published += result.published;
+    }
+    return published;
+  }
+
   const token = await fetchGoogleAccessToken();
   let published = 0;
 

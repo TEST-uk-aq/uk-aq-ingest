@@ -9,6 +9,7 @@ import {
   normalizeDropboxPath,
   uploadErrorLogJsonToDropbox,
 } from "../shared/dropbox_error_log.ts";
+import { startObservsPublishBroker } from "./observs_publish_broker.ts";
 
 configureServiceEgressMetrics("ingest.blondon_communities");
 
@@ -53,10 +54,30 @@ const PORT = parsePositiveInt(
 const REQUEST_PAYLOAD_RAW = (Deno.env.get("BLONDON_COMMUNITIES_REQUEST_PAYLOAD") ||
   "{}").trim();
 const REQUEST_PAYLOAD_OVERRIDES = parseRequestPayload(REQUEST_PAYLOAD_RAW);
-const CRON_SECRET = (Deno.env.get("SB_UK_AQ_CRON_SECRET") || "").trim();
+const CRON_SECRET = crypto.randomUUID() + crypto.randomUUID();
 const BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH =
-  (Deno.env.get("BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH") ||
-    "/app/runtime/ingest_blondon_communities/index.ts").trim();
+  "/app/runtime/ingest_blondon_communities/index.ts";
+
+function configuredDestination(key: string, protocol = "https:"): string {
+  const raw = Deno.env.get(key) || "";
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`Missing or malformed ${key} destination`);
+  }
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, "");
+  if ((protocol === "https:" ? url.protocol !== "https:" :
+    !["postgres:", "postgresql:"].includes(url.protocol)) ||
+    !hostname || url.hostname.endsWith(".") ||
+    ["metadata.google.internal", "169.254.169.254"].includes(hostname) ||
+    url.hash ||
+    protocol === "https:" && (url.username || url.password || (url.port && url.port !== "443")) ||
+    protocol === "postgres:" && url.port !== "6543") {
+    throw new Error(`Invalid ${key} destination`);
+  }
+  return `${hostname}:${url.port || "443"}`;
+}
 
 const SUPABASE_URL = requiredEnv("SUPABASE_URL");
 const SUPABASE_PRIVILEGED_KEY = requiredEnvAny(["SB_SECRET_KEY"]);
@@ -678,7 +699,6 @@ async function insertErrorLog(
     context: {
       connector_code: CONNECTOR_CODE,
       response_status: ingestResponse.status,
-      response_body: ingestResponse.body,
     },
     connector_id: connectorId,
     station_id: null,
@@ -773,17 +793,6 @@ function logSummary(message: string, details: Record<string, unknown>): void {
       ...details,
     }),
   );
-}
-
-async function forwardIngestOutput(
-  stream: ReadableStream<Uint8Array>,
-  log: (message: string) => void,
-): Promise<void> {
-  const decoder = new TextDecoder();
-  for await (const chunk of stream) {
-    // Keep child output as data. It cannot become a wrapper success event.
-    log(JSON.stringify({ message: "ingest_process_output", output: decoder.decode(chunk) }));
-  }
 }
 
 function validationTiming(raw: unknown): Record<string, number> | null {
@@ -922,30 +931,101 @@ async function main(): Promise<void> {
     station_refs_count: payloadPlan.stationRefs.length,
   });
 
-  const server = new Deno.Command("deno", {
-    args: [
-      "run",
-      "--cached-only",
-      "--allow-env",
-      "--allow-net",
-      "--allow-read",
-      "--allow-write",
-      "--deny-read=/proc,/dev/fd",
-      "--deny-write=/proc,/dev/fd,/dev/stdout,/dev/stderr",
-      BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH,
-    ],
-    env: {
-      ...Deno.env.toObject(),
-      BLONDON_COMMUNITIES_DROPBOX_UPLOAD_SOURCE: "cloud_run",
-    },
-    stdout: "piped",
-    stderr: "piped",
-  }).spawn();
-  const output = Promise.all([
-    forwardIngestOutput(server.stdout, console.log),
-    forwardIngestOutput(server.stderr, console.error),
-  ]).catch(() => logSummary("ingest_output_forward_failed", {}));
+  if (connectorId === null) connectorId = await resolveConnectorId(null);
+  const observsMode = (Deno.env.get("OBSERVS_WRITE_MODE") || "").trim().toLowerCase();
+  const pubsubMode = observsMode === "pubsub_only";
+  const childEnv: Record<string, string> = {};
+  const candidateKeys = [
+    "SUPABASE_URL", "SB_SECRET_KEY", "UK_AQ_CORE_SCHEMA", "UK_AQ_RAW_SCHEMA",
+    "BLONDON_COMMUNITIES_API_KEY", "BLONDON_COMMUNITIES_BASE_URL",
+    "BLONDON_COMMUNITIES_CONNECTOR_CODE", "BLONDON_COMMUNITIES_SERVICE_REF",
+    "BLONDON_COMMUNITIES_SERVICE_LABEL", "BLONDON_COMMUNITIES_USER_AGENT",
+    "BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS", "BLONDON_COMMUNITIES_WRITE_PROFILE",
+    "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT",
+    "BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL",
+    "BLONDON_COMMUNITIES_ERROR_DROPBOX_ALLOWED_SUPABASE_URL",
+    "UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL", "UK_AIR_ERROR_DROPBOX_ALLOWED_SUPABASE_URL",
+    "UK_AIR_ERROR_DROPBOX_FOLDER", "BLONDON_COMMUNITIES_ERROR_DROPBOX_FOLDER",
+    "UK_AQ_DROPBOX_ROOT", "DROPBOX_APP_KEY", "DROPBOX_APP_SECRET", "DROPBOX_REFRESH_TOKEN",
+    "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", "INGESTDB_RETENTION_DAYS",
+    "OBSERVS_WRITE_MODE", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT",
+    "GCP_OBSERVS_PUBSUB_TOPIC", "UK_AQ_ENV_NAME",
+    "OBSERVS_PUBSUB_PUBLISH_BATCH_SIZE", "OBS_AQIDB_SUPABASE_URL",
+    "OBS_AQIDB_SECRET_KEY", "OBS_AQIDB_RPC_SCHEMA", "UK_AQ_PUBLIC_SCHEMA",
+    "OBSERVS_UPSERT_RPC", "OBSERVS_UPSERT_CHUNK_SIZE", "OBSERVS_UPSERT_RPC_RETRIES",
+    "OBSERVS_UPSERT_RETRY_BASE_MS", "OBSERVS_UPSERT_TIMEOUT_SPLIT_MIN_ROWS",
+    "OBSERVS_UPSERT_TIMEOUT_SPLIT_MAX_DEPTH", "OBSERVS_BUFFER_FLUSH_ROWS",
+    "OBSERVS_OUTBOX_FLUSH_LIMIT", "UK_AQ_SERVICE_EGRESS_METRICS_ENABLED",
+    "UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL",
+    "UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY",
+    "UK_AQ_SERVICE_EGRESS_METRICS_SCHEMA", "UK_AQ_SERVICE_EGRESS_METRICS_RPC",
+  ] as const;
+  for (const key of candidateKeys) {
+    const value = Deno.env.get(key);
+    if (value !== undefined) childEnv[key] = value;
+  }
+  if (observsMode !== "direct") {
+    delete childEnv.OBS_AQIDB_SECRET_KEY;
+  }
+  if (!["1", "true", "yes", "y", "on"].includes(
+    (childEnv.UK_AQ_SERVICE_EGRESS_METRICS_ENABLED || "").trim().toLowerCase(),
+  )) {
+    delete childEnv.UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY;
+  }
+  childEnv.SB_UK_AQ_CRON_SECRET = CRON_SECRET;
+  childEnv.DENO_DIR = "/deno-dir";
+  childEnv.BLONDON_COMMUNITIES_DROPBOX_UPLOAD_SOURCE = "cloud_run";
+  childEnv.BLONDON_COMMUNITIES_LOCAL_PORT = String(PORT);
+  const destinations = [
+    configuredDestination("SUPABASE_URL"),
+    configuredDestination("BLONDON_COMMUNITIES_BASE_URL"),
+    "127.0.0.1:" + PORT,
+    "api.dropbox.com:443",
+    "content.dropboxapi.com:443",
+  ];
+  if (childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL) {
+    destinations.push(configuredDestination("UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", "postgres:"));
+  }
+  if (observsMode === "direct") {
+    destinations.push(configuredDestination("OBS_AQIDB_SUPABASE_URL"));
+  }
+  if (["1", "true", "yes", "y", "on"].includes(
+    (childEnv.UK_AQ_SERVICE_EGRESS_METRICS_ENABLED || "").trim().toLowerCase(),
+  )) {
+    destinations.push(configuredDestination("UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL"));
+  }
+  const broker = pubsubMode ? startObservsPublishBroker(connectorId) : null;
+  if (broker) {
+    childEnv.UK_AQ_OBSERVS_PUBLISH_BROKER_URL = broker.url;
+    childEnv.UK_AQ_OBSERVS_PUBLISH_BROKER_SECRET = broker.secret;
+    destinations.push(new URL(broker.url).host);
+  }
 
+  let server: Deno.ChildProcess;
+  try {
+    server = new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--cached-only",
+        "--no-config",
+        "--no-prompt",
+        "--deny-import",
+        "--deny-run",
+        "--deny-ffi",
+        "--allow-env=" + Object.keys(childEnv).join(","),
+        "--allow-net=" + [...new Set(destinations)].join(","),
+        "--deny-net=metadata.google.internal:80,169.254.169.254:80",
+        BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH,
+      ],
+      env: childEnv,
+      clearEnv: true,
+      stdout: "null",
+      stderr: "null",
+    }).spawn();
+  } catch (error) {
+    if (broker) await broker.close();
+    throw error;
+  }
   let ingestResponse: IngestResponse | null = null;
 
   try {
@@ -1026,7 +1106,7 @@ async function main(): Promise<void> {
         });
       }
       throw new Error(
-        `ingest_blondon_communities failed (${ingestResponse.status}): ${ingestResponse.raw}`,
+        `ingest_blondon_communities failed (HTTP ${ingestResponse.status}).`,
       );
     }
 
@@ -1065,11 +1145,18 @@ async function main(): Promise<void> {
     }
     try {
       await Promise.race([
-        Promise.all([server.status, output]),
+        server.status,
         new Promise((resolve) => setTimeout(resolve, 5000)),
       ]);
     } catch {
       // Ignore shutdown race.
+    }
+    if (broker) {
+      try {
+        await broker.close();
+      } catch (error) {
+        logSummary("broker_close_failed", { error: shortError(error) });
+      }
     }
   }
 

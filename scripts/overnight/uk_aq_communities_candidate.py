@@ -98,7 +98,8 @@ def read_request(path=None):
     if fields["class"] == "deploy":
         allowed |= {"publish_sha256", "base_image"}
         require(re.fullmatch(r"[0-9a-f]{64}", scope.get("publish_sha256", "")), "Pin the approved publication configuration")
-        require(re.fullmatch(r"denoland/deno@sha256:[0-9a-f]{64}", scope.get("base_image", "")), "Pin the Deno base image")
+        require(re.fullmatch(r"denoland/deno:2\.9\.8@sha256:[0-9a-f]{64}", scope.get("base_image", "")),
+                "Pin the reviewed Deno base image")
     if fields["class"] == "rollback":
         allowed.add("restore_confirmed_candidate")
         require(scope.get("restore_confirmed_candidate", True) is True, "Invalid experiment restoration policy")
@@ -119,6 +120,11 @@ def read_request(path=None):
     if fields["class"] == "rollback":
         require(revision(fields.get("rollback_to")) and fields["rollback_to"] != fields["candidate_revision"],
                 "Rollback needs a distinct recorded source revision")
+    if fields["class"] == "deploy":
+        # The reviewed Deno 2.9.8 runtime has a reported permission bypass.
+        # Do not admit editable source until a patched runtime or independently
+        # enforced OS boundary has been reviewed and this gate is replaced.
+        raise Refused("Hosted candidate deployment is disabled pending a reviewed runtime isolation fix")
     return fields
 
 
@@ -578,7 +584,9 @@ def checkout_context(path, operation, destination, seed):
     recipe = git(path, "show", f"{reviewed}:{DOCKERFILE}").decode("utf-8")
     base = os.environ.get("BASE_IMAGE", "")
     require(base == operation["scope"]["base_image"]
-            and recipe.splitlines()[0] == "FROM denoland/deno:2.5.0", "Pin the reviewed Deno base image digest")
+            and recipe.splitlines()[0] == "FROM " + base
+            and re.fullmatch(r"denoland/deno:2\.9\.8@sha256:[0-9a-f]{64}", base),
+            "Pin the reviewed immutable Deno base image digest")
     write_context(path, reviewed, seed, recipe, base)
     write_context(path, operation["candidate_revision"], destination, recipe, "communities-candidate-dependencies:local")
 
