@@ -48,6 +48,17 @@ For agents operating in a local checkout, including VS Code Codex:
 - Fetching from remotes, inspecting remote branches and checking out an existing branch are permitted when needed for the requested task, provided unrelated local work is not overwritten or discarded.
 - If the user explicitly requests a particular local Git operation in the current task, perform only that named operation. A request to implement code alone never authorises commit or push.
 
+### Controller-managed overnight agents
+
+<!-- uk-aq-overnight-authority: system_docs/overnight_development/contract.md -->
+
+- Only an explicitly operator-authorised controller-managed overnight run uses this mode. The ordinary interactive local/editor defaults above remain unchanged, including interactive VS Code work on Ingest.
+- Read the future Overnight Development contract via the authoritative system overview and `system_docs/overnight_development/README.md` before implementing or operating this mode.
+- Where the current run explicitly authorises the named TEST repository and branch creation, commits, pushes and PRs, the agent may perform those operations on its dedicated overnight development branch and open/update a PR targeting TEST `main`. No direct push to main, force push, merge or LIVE operation.
+- Explicitly authorised bounded classes of TEST deployments and operational actions may be performed within that run without repeated approval; do not infer remote-operation authority from code or Git authority. Candidate-branch deployment must be supported and authorised.
+- Keep the execution boundary and run-specific permissions required by the contract. If an approach is blocked, record it and continue other compliant work; do not weaken any active domain contract or edit authoritative system docs.
+- This mode is future TEST operational authority, not permission to activate unattended operation before its applicable local and provider-side execution boundaries are demonstrated. Preserve the active ingest contracts, including checkpoint durability, source quotas and recovery semantics.
+
 ### Codex Cloud agents
 
 For agents operating in Codex Cloud:
