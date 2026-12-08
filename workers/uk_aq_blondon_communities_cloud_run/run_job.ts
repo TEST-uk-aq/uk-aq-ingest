@@ -766,10 +766,50 @@ function logSummary(message: string, details: Record<string, unknown>): void {
     JSON.stringify({
       ts: new Date().toISOString(),
       connector_code: CONNECTOR_CODE,
+      run_evidence_id: Deno.args[0] || null,
+      controller_invocation: Deno.args[1] === "true",
+      trigger_mode: Deno.env.get("BLONDON_COMMUNITIES_TRIGGER_MODE") || null,
       message,
       ...details,
     }),
   );
+}
+
+async function forwardIngestOutput(
+  stream: ReadableStream<Uint8Array>,
+  log: (message: string) => void,
+): Promise<void> {
+  const decoder = new TextDecoder();
+  for await (const chunk of stream) {
+    // Keep child output as data. It cannot become a wrapper success event.
+    log(JSON.stringify({ message: "ingest_process_output", output: decoder.decode(chunk) }));
+  }
+}
+
+function validationTiming(raw: unknown): Record<string, number> | null {
+  const value = toObject(raw);
+  if (!value) return null;
+  const result: Record<string, number> = {};
+  for (const key of ["calls", "total_ms", "failed", "total_with_backoff_ms"]) {
+    const number = value[key];
+    if (typeof number === "number" && Number.isFinite(number) && number >= 0) {
+      result[key] = number;
+    }
+  }
+  return result;
+}
+
+function validationDiagnostics(raw: unknown): Record<string, unknown> | null {
+  const value = toObject(raw);
+  if (!value) return null;
+  const database = toObject(value.database);
+  return {
+    source_api: validationTiming(value.source_api),
+    database: Object.fromEntries(
+      ["timeseries_references", "observations", "species_checkpoints", "station_checkpoints", "latest_values"]
+        .map((key) => [key, validationTiming(database?.[key])]),
+    ),
+  };
 }
 
 async function runIngestOnce(
@@ -885,19 +925,26 @@ async function main(): Promise<void> {
   const server = new Deno.Command("deno", {
     args: [
       "run",
+      "--cached-only",
       "--allow-env",
       "--allow-net",
       "--allow-read",
       "--allow-write",
+      "--deny-read=/proc,/dev/fd",
+      "--deny-write=/proc,/dev/fd,/dev/stdout,/dev/stderr",
       BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH,
     ],
     env: {
       ...Deno.env.toObject(),
       BLONDON_COMMUNITIES_DROPBOX_UPLOAD_SOURCE: "cloud_run",
     },
-    stdout: "inherit",
-    stderr: "inherit",
+    stdout: "piped",
+    stderr: "piped",
   }).spawn();
+  const output = Promise.all([
+    forwardIngestOutput(server.stdout, console.log),
+    forwardIngestOutput(server.stderr, console.error),
+  ]).catch(() => logSummary("ingest_output_forward_failed", {}));
 
   let ingestResponse: IngestResponse | null = null;
 
@@ -987,6 +1034,13 @@ async function main(): Promise<void> {
       run_status: runStatus,
       response_status: ingestResponse.status,
       connector_id: connectorId,
+      wall_ms: Date.parse(runEndedAtIso) - now.getTime(),
+      run_started_at: runStartedAtIso,
+      run_ended_at: runEndedAtIso,
+      run_row_persisted: true,
+      partial: typeof payload?.partial === "boolean" ? payload.partial : null,
+      stations_selected: toIntegerOrNull(payload?.stations_selected),
+      performance_diagnostics_v1: validationDiagnostics(payload?.performance_diagnostics_v1),
       observations_upserted: toIntegerOrNull(payload?.observations_upserted),
       observations_rows_input: toIntegerOrNull(payload?.observations_rows_input),
       observations_rows_prepared: toIntegerOrNull(
@@ -1011,7 +1065,7 @@ async function main(): Promise<void> {
     }
     try {
       await Promise.race([
-        server.status,
+        Promise.all([server.status, output]),
         new Promise((resolve) => setTimeout(resolve, 5000)),
       ]);
     } catch {

@@ -1,0 +1,238 @@
+name: Breathe London Communities candidate operation
+run-name: Communities candidate ${{ inputs.operation_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation_id:
+        required: true
+        type: string
+      operation_json:
+        required: true
+        type: string
+      expected_workflow_revision:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Shared with the regular Ingest Cloud Run deployment. Never supersede a running mutation.
+concurrency:
+  group: uk-aq-ingest-cloud-run-shared-secret-deploy
+  queue: max
+  cancel-in-progress: false
+
+env:
+  OPERATION_ID: ${{ inputs.operation_id }}
+  OPERATION_JSON: ${{ inputs.operation_json }}
+  EXPECTED_WORKFLOW_REVISION: ${{ inputs.expected_workflow_revision }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      kind: ${{ steps.plan.outputs.kind }}
+      branch: ${{ steps.plan.outputs.branch }}
+      source: ${{ steps.plan.outputs.source }}
+      operation: ${{ steps.plan.outputs.operation }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: plan
+        run: python3 scripts/overnight/uk_aq_communities_candidate.py plan
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.kind == 'deploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      archive_sha256: ${{ steps.build.outputs.archive_sha256 }}
+      image_id: ${{ steps.build.outputs.image_id }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ needs.plan.outputs.branch }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+      - id: build
+        name: Build the exact admitted tree without credentials
+        env:
+          BASE_IMAGE: ${{ vars.UK_AQ_COMMUNITIES_CANDIDATE_BASE_IMAGE }}
+          SOURCE: ${{ needs.plan.outputs.source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 trusted/scripts/overnight/uk_aq_communities_candidate.py context \
+            --checkout candidate --context "$RUNNER_TEMP/communities-build" \
+            --seed "$RUNNER_TEMP/communities-dependencies"
+          docker build --pull -t communities-candidate-dependencies:local "$RUNNER_TEMP/communities-dependencies" \
+            >"$RUNNER_TEMP/communities-dependencies.log" 2>&1 || {
+              echo "The reviewed dependency image could not be prepared." >&2
+              exit 1
+            }
+          docker build --network=none --label "org.opencontainers.image.revision=$SOURCE" \
+            -t communities-candidate:local "$RUNNER_TEMP/communities-build" \
+            >"$RUNNER_TEMP/communities-build.log" 2>&1 || {
+              echo "Candidate build failed. Review the local structural check and build inputs." >&2
+              exit 1
+            }
+          image_id="$(docker image inspect --format '{{.Id}}' communities-candidate:local)"
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker save communities-candidate:local | gzip -1 > "$RUNNER_TEMP/communities-image.tar.gz"
+          sha="$(sha256sum "$RUNNER_TEMP/communities-image.tar.gz" | cut -d' ' -f1)"
+          printf 'image_id=%s\narchive_sha256=%s\n' "$image_id" "$sha" >> "$GITHUB_OUTPUT"
+      - id: upload
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: communities-image-${{ needs.plan.outputs.operation }}
+          path: ${{ runner.temp }}/communities-image.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    if: needs.plan.outputs.kind == 'deploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: communities-candidate-publish
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      source: ${{ needs.plan.outputs.source }}
+      image: ${{ steps.registry.outputs.image }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: registry
+        env:
+          PUBLISH_CONFIG: ${{ vars.UK_AQ_COMMUNITIES_CANDIDATE_CONFIG }}
+        run: python3 scripts/overnight/uk_aq_communities_candidate.py registry
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          path: ${{ runner.temp }}/communities-verified
+          merge-multiple: true
+      - name: Verify archive and image metadata before registry authentication
+        env:
+          ARCHIVE_SHA: ${{ needs.build.outputs.archive_sha256 }}
+          IMAGE_ID: ${{ needs.build.outputs.image_id }}
+          SOURCE: ${{ needs.plan.outputs.source }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/communities-verified/communities-image.tar.gz"
+          [[ "$ARCHIVE_SHA" =~ ^[0-9a-f]{64}$ && "$IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ && "$SOURCE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(sha256sum "$archive" | cut -d' ' -f1)" == "$ARCHIVE_SHA" ]]
+          docker load --input "$archive" >"$RUNNER_TEMP/communities-load.log" 2>&1
+          [[ "$(docker image inspect --format '{{.Id}}' communities-candidate:local)" == "$IMAGE_ID" ]]
+          [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' communities-candidate:local)" == "$SOURCE" ]]
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ vars.GCP_BLONDON_COMMUNITIES_CANDIDATE_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_BLONDON_COMMUNITIES_CANDIDATE_IDENTITY }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - id: push
+        name: Publish the verified image to the candidate repository
+        env:
+          GOOGLE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          SOURCE: ${{ needs.plan.outputs.source }}
+          IMAGE: ${{ steps.registry.outputs.image }}
+          REGISTRY: ${{ steps.registry.outputs.registry }}
+          OPERATION: ${{ needs.plan.outputs.operation }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$RUNNER_TEMP/communities-docker"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          trap 'docker logout "$REGISTRY" >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GOOGLE_ACCESS_TOKEN" | docker login "$REGISTRY" -u oauth2accesstoken --password-stdin >/dev/null
+          ref="$IMAGE:$SOURCE-$OPERATION"
+          docker tag communities-candidate:local "$ref"
+          docker push "$ref" >"$RUNNER_TEMP/communities-push.log" 2>&1
+          digest="$(awk '/digest: sha256:/ {for (i=1;i<NF;i++) if ($i=="digest:") print $(i+1)}' "$RUNNER_TEMP/communities-push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+  control:
+    needs: [plan, publish]
+    if: ${{
+      !cancelled() && needs.plan.result == 'success' &&
+      ((needs.plan.outputs.kind == 'deploy' && needs.publish.result == 'success') ||
+      (needs.plan.outputs.kind != 'deploy' && needs.publish.result == 'skipped')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 48
+    environment: communities-candidate-control
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Recheck trusted dispatch before authentication
+        run: python3 scripts/overnight/uk_aq_communities_candidate.py plan
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ vars.GCP_BLONDON_COMMUNITIES_CANDIDATE_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_BLONDON_COMMUNITIES_CANDIDATE_IDENTITY }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+      - name: Observe, validate, deploy or restore
+        env:
+          GOOGLE_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          CONTROL_CONFIG: ${{ vars.UK_AQ_COMMUNITIES_CANDIDATE_CONFIG }}
+          CANDIDATE_DISPATCH_SECRET: ${{ needs.plan.outputs.kind == 'validate' && secrets.UK_AQ_COMMUNITIES_CANDIDATE_DISPATCH_SECRET || '' }}
+          PUBLISHED_DIGEST: ${{ needs.publish.outputs.digest }}
+          PUBLISHED_SOURCE: ${{ needs.publish.outputs.source }}
+          PUBLISHED_IMAGE: ${{ needs.publish.outputs.image }}
+        run: python3 scripts/overnight/uk_aq_communities_candidate.py control
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: overnight-receipt-${{ needs.plan.outputs.operation }}
+          path: ${{ runner.temp }}/overnight-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+
+  build-rejected:
+    needs: [plan, build, publish]
+    if: ${{
+      !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.kind == 'deploy' &&
+      (needs.build.result == 'failure' || needs.publish.result == 'failure') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Record that Cloud Run admission was never attempted
+        run: python3 scripts/overnight/uk_aq_communities_candidate.py build-rejected
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: overnight-receipt-${{ needs.plan.outputs.operation }}
+          path: ${{ runner.temp }}/overnight-receipt.json
+          if-no-files-found: error
+          retention-days: 14

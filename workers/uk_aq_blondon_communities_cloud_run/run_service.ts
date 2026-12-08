@@ -293,6 +293,8 @@ async function recoverTimedOutConnectorState(
 async function runJob(
   triggerMode: string,
   currentTaskName: string | null,
+  evidenceId: string,
+  controllerInvocation: boolean,
 ): Promise<RunJobResult> {
   const childEnv: Record<string, string> = {
     ...Deno.env.toObject(),
@@ -310,6 +312,8 @@ async function runJob(
       "--allow-write",
       "--allow-run",
       RUN_JOB_SCRIPT,
+      evidenceId,
+      String(controllerInvocation),
     ],
     env: childEnv,
     stdout: "inherit",
@@ -341,6 +345,8 @@ async function runJob(
       ts: new Date().toISOString(),
       service: "uk_aq_blondon_communities_cloud_run",
       message: "child_timeout",
+      run_evidence_id: evidenceId,
+      controller_invocation: controllerInvocation,
       timeout_seconds: Math.trunc(CHILD_TIMEOUT_MS / 1000),
       trigger_mode: triggerMode,
       current_task_name: currentTaskName,
@@ -424,6 +430,12 @@ serve(async (req: Request) => {
     body = null;
   }
   const triggerMode = resolveTriggerMode(req, body);
+  const requestedEvidenceId = req.headers.get("x-uk-aq-run-evidence") || "";
+  const controllerInvocation = triggerMode === "manual" &&
+    /^[0-9a-f]{32}$/.test(requestedEvidenceId);
+  const evidenceId = controllerInvocation
+    ? requestedEvidenceId
+    : crypto.randomUUID().replaceAll("-", "");
   const currentTaskName =
     (req.headers.get("x-cloudtasks-taskname") || "").trim() || null;
 
@@ -431,7 +443,12 @@ serve(async (req: Request) => {
 
   inFlight = true;
   try {
-    const result = await runJob(triggerMode, currentTaskName);
+    const result = await runJob(
+      triggerMode,
+      currentTaskName,
+      evidenceId,
+      controllerInvocation,
+    );
     if (result.timedOut) {
       await cleanupStaleIngestProcesses("post_timeout");
     }
@@ -454,6 +471,7 @@ serve(async (req: Request) => {
       JSON.stringify({
         ok: result.success,
         trigger_mode: triggerMode,
+        run_evidence_id: evidenceId,
         current_task_name: currentTaskName,
         code: result.code,
         signal: result.signal,

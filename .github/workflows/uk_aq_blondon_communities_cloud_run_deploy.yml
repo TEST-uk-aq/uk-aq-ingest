@@ -28,6 +28,7 @@ concurrency:
 
 jobs:
   deploy-blondon-communities-service:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read

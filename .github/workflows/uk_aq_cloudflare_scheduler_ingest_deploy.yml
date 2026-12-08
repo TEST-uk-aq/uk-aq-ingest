@@ -18,6 +18,7 @@ permissions:
 
 jobs:
   deploy-ingest-scheduler:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '' }}

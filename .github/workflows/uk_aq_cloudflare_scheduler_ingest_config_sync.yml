@@ -26,10 +26,9 @@ concurrency:
 
 jobs:
   sync-jobs:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     env:
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || '' }}
       SCHEDULER_D1_DATABASE: uk_aq_cron_scheduler_ingest_db
       JOBS_FILE: cloudflare/scheduler/jobs.toml
       SYNC_SCRIPT: cloudflare/scheduler/scripts/sync_jobs.py
@@ -37,6 +36,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - name: Setup patched Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -57,23 +58,15 @@ jobs:
             --sql-file /tmp/scheduler_jobs_sync.sql \
             --json-file /tmp/scheduler_jobs_expected.json
 
-      - name: Validate Cloudflare credentials for remote sync
-        if: github.event_name != 'pull_request'
-        run: |
-          set -euo pipefail
-          if [ -z "${CLOUDFLARE_ACCOUNT_ID}" ]; then
-            echo "Missing secret CLOUDFLARE_ACCOUNT_ID."
-            exit 1
-          fi
-          if [ -z "${CLOUDFLARE_API_TOKEN}" ]; then
-            echo "Missing secret CLOUDFLARE_API_TOKEN."
-            exit 1
-          fi
-
       - name: Apply scheduler jobs to remote D1
         if: github.event_name != 'pull_request'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing Cloudflare account ID}"
+          : "${CLOUDFLARE_API_TOKEN:?Missing Cloudflare API token}"
           npx --yes wrangler@4.121.0 d1 execute "${SCHEDULER_D1_DATABASE}" \
             --remote \
             --config "${WRANGLER_CONFIG}" \
@@ -81,6 +74,9 @@ jobs:
 
       - name: Verify remote D1 matches jobs.toml
         if: github.event_name != 'pull_request'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
           npx --yes wrangler@4.121.0 d1 execute "${SCHEDULER_D1_DATABASE}" \
