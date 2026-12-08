@@ -4,11 +4,13 @@ on:
   push:
     paths:
       - ".github/workflows/*.yml"
+      - ".github/workflows/*.yaml"
       - "scripts/uk_aq_sync_github_secrets.sh"
       - "config/uk_aq_github_env_targets.csv"
   pull_request:
     paths:
       - ".github/workflows/*.yml"
+      - ".github/workflows/*.yaml"
       - "scripts/uk_aq_sync_github_secrets.sh"
       - "config/uk_aq_github_env_targets.csv"
   workflow_dispatch:
@@ -25,120 +27,125 @@ jobs:
 
       - name: Validate env target map against workflows
         run: |
-          python3 - <<'PY'
-          import csv
-          import re
-          import sys
-          from pathlib import Path
+          ruby - <<'RUBY'
+          require 'csv'
+          require 'yaml'
 
-          map_path = Path("config/uk_aq_github_env_targets.csv")
-          workflows_dir = Path(".github/workflows")
-          allowed_targets = {"secret", "variable", "both", "local"}
-          key_re = re.compile(r"^[A-Z0-9_]+$")
+          MAP_PATH = 'config/uk_aq_github_env_targets.csv'
+          TARGETS = %w[secret variable both local].freeze
+          CANDIDATE_WORKFLOW = '.github/workflows/uk_aq_blondon_communities_candidate.yml'
+          JOB_ENVIRONMENTS = {
+            'publish' => 'communities-candidate-publish',
+            'control' => 'communities-candidate-control'
+          }.freeze
+          # Keep these keys local in the sync map. Only the declared jobs can use them.
+          PROTECTED_REFERENCES = {
+            'GCP_BLONDON_COMMUNITIES_CANDIDATE_IDENTITY' => ['vars', %w[publish control]],
+            'GCP_BLONDON_COMMUNITIES_CANDIDATE_WIF_PROVIDER' => ['vars', %w[publish control]],
+            'UK_AQ_COMMUNITIES_CANDIDATE_CONFIG' => ['vars', %w[publish control]],
+            'UK_AQ_COMMUNITIES_CANDIDATE_DISPATCH_SECRET' => ['secrets', %w[control]]
+          }.freeze
+          REFERENCE = /\b(vars|secrets)\s*(?:\.\s*([A-Z0-9_]+)\b|\[\s*'([A-Z0-9_]+)'\s*\])/i
 
-          if not map_path.exists():
-              print(f"Missing mapping file: {map_path}", file=sys.stderr)
-              sys.exit(1)
+          def load_mapping
+            abort "Missing mapping file: #{MAP_PATH}" unless File.file?(MAP_PATH)
 
-          mapping = {}
-          with map_path.open("r", encoding="utf-8", newline="") as handle:
-              reader = csv.DictReader(handle)
-              if not reader.fieldnames:
-                  print(f"Mapping file is empty: {map_path}", file=sys.stderr)
-                  sys.exit(1)
-              normalized = {name.strip().lower(): name for name in reader.fieldnames}
-              if "key" not in normalized or "target" not in normalized:
-                  print(
-                      "Mapping file must contain 'key' and 'target' columns.",
-                      file=sys.stderr,
-                  )
-                  sys.exit(1)
-              key_col = normalized["key"]
-              target_col = normalized["target"]
+            csv = CSV.read(MAP_PATH, headers: true, encoding: 'UTF-8',
+                           header_converters: ->(header) { header&.strip&.downcase })
+            unless %w[key target].all? { |column| csv.headers.include?(column) }
+              abort "#{MAP_PATH} must contain 'key' and 'target' columns."
+            end
 
-              for idx, row in enumerate(reader, start=2):
-                  key = (row.get(key_col) or "").strip()
-                  target = (row.get(target_col) or "").strip().lower()
-                  if not key:
-                      continue
-                  if not key_re.match(key):
-                      print(
-                          f"Invalid key '{key}' at {map_path}:{idx}. Use uppercase [A-Z0-9_].",
-                          file=sys.stderr,
-                      )
-                      sys.exit(1)
-                  if target not in allowed_targets:
-                      print(
-                          f"Invalid target '{target}' for key '{key}' at {map_path}:{idx}.",
-                          f"Allowed targets: {', '.join(sorted(allowed_targets))}.",
-                          file=sys.stderr,
-                      )
-                      sys.exit(1)
-                  prev = mapping.get(key)
-                  if prev and prev != target:
-                      print(
-                          f"Conflicting targets for key '{key}' in {map_path}: {prev} vs {target}.",
-                          file=sys.stderr,
-                      )
-                      sys.exit(1)
-                  mapping[key] = target
+            mapping = {}
+            csv.each.with_index(2) do |row, line|
+              key = row['key'].to_s.strip
+              target = row['target'].to_s.strip.downcase
+              next if key.empty?
 
-          var_refs = {}
-          secret_refs = {}
-          var_pat = re.compile(r"\bvars\.([A-Z0-9_]+)\b")
-          secret_pat = re.compile(r"\bsecrets\.([A-Z0-9_]+)\b")
+              abort "Invalid key '#{key}' at #{MAP_PATH}:#{line}." unless key.match?(/\A[A-Z0-9_]+\z/)
+              abort "Invalid target '#{target}' at #{MAP_PATH}:#{line}." unless TARGETS.include?(target)
+              if mapping.key?(key) && mapping[key] != target
+                abort "Conflicting targets for #{key} at #{MAP_PATH}:#{line}."
+              end
+              mapping[key] = target
+            end
+            mapping
+          end
 
-          for wf in sorted(workflows_dir.glob("*.yml")):
-              text = wf.read_text(encoding="utf-8")
-              for key in var_pat.findall(text):
-                  var_refs.setdefault(key, set()).add(str(wf))
-              for key in secret_pat.findall(text):
-                  secret_refs.setdefault(key, set()).add(str(wf))
+          def each_reference(value, &block)
+            case value
+            when Hash
+              value.each do |key, child|
+                each_reference(key, &block)
+                each_reference(child, &block)
+              end
+            when Array
+              value.each { |child| each_reference(child, &block) }
+            when String
+              value.scan(REFERENCE) do |context, property, index|
+                yield context.downcase, (property || index).upcase
+              end
+            end
+          end
 
-          all_ref_keys = sorted(set(var_refs) | set(secret_refs))
-          missing = []
-          mismatches = []
+          mapping = load_mapping
+          errors = []
+          seen_protected = {}
+          refs = Hash.new { |hash, key| hash[key] = {} }
+          PROTECTED_REFERENCES.each_key do |key|
+            errors << "#{key}: protected key must be mapped as 'local', found #{mapping[key].inspect}." unless mapping[key] == 'local'
+          end
 
-          for key in all_ref_keys:
-              expected = (
-                  "both"
-                  if key in var_refs and key in secret_refs
-                  else ("variable" if key in var_refs else "secret")
-              )
-              actual = mapping.get(key)
-              if actual is None:
-                  refs = sorted(var_refs.get(key, set()) | secret_refs.get(key, set()))
-                  missing.append((key, expected, refs))
-                  continue
-              if actual != expected:
-                  refs = sorted(var_refs.get(key, set()) | secret_refs.get(key, set()))
-                  mismatches.append((key, expected, actual, refs))
+          collect = lambda do |value, location, protected_job = nil|
+            each_reference(value) do |context, key|
+              if PROTECTED_REFERENCES.key?(key)
+                expected_context, jobs = PROTECTED_REFERENCES.fetch(key)
+                if context == expected_context && jobs.include?(protected_job)
+                  seen_protected[key] = true
+                else
+                  errors << "#{context}.#{key} at #{location}: requires #{expected_context} in an approved protected job (#{jobs.join(', ')})."
+                end
+              else
+                refs[key][context] ||= []
+                refs[key][context] << location
+              end
+            end
+          end
 
-          if missing or mismatches:
-              if missing:
-                  print("Missing key mappings:", file=sys.stderr)
-                  for key, expected, refs in missing:
-                      print(
-                          f"  - {key}: expected '{expected}' (referenced in {', '.join(refs)})",
-                          file=sys.stderr,
-                      )
-              if mismatches:
-                  print("Mismatched key mappings:", file=sys.stderr)
-                  for key, expected, actual, refs in mismatches:
-                      print(
-                          f"  - {key}: expected '{expected}', found '{actual}' (referenced in {', '.join(refs)})",
-                          file=sys.stderr,
-                      )
-              print(
-                  "\nUpdate config/uk_aq_github_env_targets.csv to match workflow vars/secrets usage.",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
+          Dir.glob('.github/workflows/*.{yml,yaml}').sort.each do |path|
+            workflow = YAML.safe_load(File.read(path, encoding: 'UTF-8'), aliases: true, filename: path)
+            jobs = workflow.fetch('jobs')
+            collect.call(workflow.reject { |key, _| key == 'jobs' }, path)
 
-          print(
-              "Validated GitHub env targets:",
-              f"{len(mapping)} mapped keys,",
-              f"{len(var_refs)} vars refs,",
-              f"{len(secret_refs)} secrets refs.",
-          )
-          PY
+            jobs.each do |job_id, job|
+              location = "#{path}#jobs.#{job_id}"
+              environment = job['environment']
+              environment = environment['name'] if environment.is_a?(Hash)
+              expected_environment = JOB_ENVIRONMENTS[job_id]
+              if path == CANDIDATE_WORKFLOW && expected_environment && environment == expected_environment
+                # Job selection and other pre-run fields cannot consume protected values.
+                collect.call(job.slice('env', 'steps'), location, job_id)
+                collect.call(job.reject { |key, _| %w[env steps].include?(key) }, location)
+              else
+                collect.call(job, location)
+              end
+            end
+          end
+
+          refs.sort.each do |key, contexts|
+            expected = contexts.size == 2 ? 'both' : (contexts.key?('vars') ? 'variable' : 'secret')
+            actual = mapping[key]
+            next if actual == expected
+
+            detail = actual ? "found '#{actual}'" : 'mapping missing'
+            errors << "#{key}: expected '#{expected}', #{detail} (referenced in #{contexts.values.flatten.uniq.sort.join(', ')})."
+          end
+
+          unless errors.empty?
+            warn "GitHub env target validation failed:\n  - #{errors.uniq.join("\n  - ")}"
+            exit 1
+          end
+
+          puts "Validated GitHub env targets: #{mapping.size} mapped keys, " \
+               "#{refs.size} ordinary referenced keys, #{seen_protected.size} protected environment keys."
+          RUBY
