@@ -31,7 +31,7 @@ COPY supabase/functions/_shared/fetch_egress_patch.ts /app/supabase/functions/_s
 COPY supabase/functions/_shared/egress_metrics.ts /app/supabase/functions/_shared/egress_metrics.ts
 COPY supabase/functions/_shared/service_egress_metrics.ts /app/supabase/functions/_shared/service_egress_metrics.ts
 
-ENV PORT=8000
+ENV PORT=8080
 ENV BLONDON_COMMUNITIES_LOCAL_PORT=8000
 ENV DENO_DIR=/deno-dir
 

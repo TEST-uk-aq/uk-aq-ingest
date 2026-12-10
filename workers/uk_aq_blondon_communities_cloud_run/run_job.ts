@@ -959,6 +959,11 @@ async function main(): Promise<void> {
     "UK_AQ_SERVICE_EGRESS_METRICS_SUPABASE_URL",
     "UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY",
     "UK_AQ_SERVICE_EGRESS_METRICS_SCHEMA", "UK_AQ_SERVICE_EGRESS_METRICS_RPC",
+    "UK_AQ_EGRESS_LOG_SAMPLE_RATE", "UK_AQ_EGRESS_METRICS_DB_ENABLED",
+    "UK_AQ_EGRESS_METRICS_CLEANUP_SAMPLE_RATE", "UK_AQ_EGRESS_METRICS_CLEANUP_MIN_INTERVAL_MS",
+    "UK_AQ_EGRESS_METRICS_AGG_RETENTION_DAYS", "UK_AQ_EGRESS_METRICS_RAW_RETENTION_DAYS",
+    "UK_AQ_POSTGREST_EGRESS_CAPTURE_ENABLED", "UK_AQ_POSTGREST_EGRESS_CAPTURE_SAMPLE_RATE",
+    "UK_AQ_POSTGREST_EGRESS_CAPTURE_URLS",
   ] as const;
   for (const key of candidateKeys) {
     const value = Deno.env.get(key);
@@ -1001,6 +1006,20 @@ async function main(): Promise<void> {
     destinations.push(new URL(broker.url).host);
   }
 
+  // Optional reads need permission even when the value is absent. The child
+  // still receives only the values selected above in a cleared environment.
+  const envPermissions = new Set([...candidateKeys, ...Object.keys(childEnv)]);
+  if (childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL) {
+    // postgres 3.4.7 reads unset libpq defaults even with an explicit URL.
+    for (const key of [
+      "PGMAX_PIPELINE", "PGBACKOFF", "PGKEEP_ALIVE", "PGDEBUG", "PGPUBLICATIONS",
+      "PGTARGET_SESSION_ATTRS", "PGAPPNAME", "PGTARGETSESSIONATTRS",
+      "PGDATABASE", "PGPASSWORD", "PGUSERNAME", "PGUSER", "USERNAME", "USER", "LOGNAME",
+    ]) {
+      envPermissions.add(key);
+    }
+  }
+
   let server: Deno.ChildProcess;
   try {
     server = new Deno.Command(Deno.execPath(), {
@@ -1009,10 +1028,11 @@ async function main(): Promise<void> {
         "--cached-only",
         "--no-config",
         "--no-prompt",
-        "--deny-import",
+        // The protected build checks the graph and seeds these HTTPS modules.
+        "--allow-import=deno.land:443,esm.sh:443",
         "--deny-run",
         "--deny-ffi",
-        "--allow-env=" + Object.keys(childEnv).join(","),
+        "--allow-env=" + [...envPermissions].join(","),
         "--allow-net=" + [...new Set(destinations)].join(","),
         "--deny-net=metadata.google.internal:80,169.254.169.254:80",
         BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH,

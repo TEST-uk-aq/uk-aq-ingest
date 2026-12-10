@@ -1908,6 +1908,7 @@ function summarizeStationRefs(refs: string[]): { count: number; refs: string[]; 
   };
 }
 
+const localIngestPort = Deno.env.get("BLONDON_COMMUNITIES_LOCAL_PORT");
 serve(async (req) => {
   console.log("ingest_blondon_communities request", {
     method: req.method,
@@ -2816,4 +2817,4 @@ serve(async (req) => {
     },
   });
   });
-});
+}, localIngestPort ? { hostname: "127.0.0.1", port: Number(localIngestPort) } : undefined);
