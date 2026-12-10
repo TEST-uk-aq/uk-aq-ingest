@@ -25,6 +25,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, 
 from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
 import requests
+from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +51,7 @@ DEFAULT_SEARCH_URL = (
 )
 SITE_INFO_URL = f"{UK_AIR_BASE_URL}/networks/site-info"
 FLAT_FILES_URL = f"{UK_AIR_BASE_URL}/data/flat_files"
+ANNUAL_FILES_URL = f"{UK_AIR_BASE_URL}/datastore/data_files/site_pol_data"
 DEFAULT_USER_AGENT = "Mozilla/5.0 (ukair_bc_reference_refresh)"
 PAGE_SIZE = 500
 UPSERT_BATCH_SIZE = 200
@@ -57,6 +59,8 @@ UPSTREAM_UNAVAILABLE_EXIT_CODE = 75
 RETRYABLE_HTTP_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 CATALOGUE_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 MAINTENANCE_HTML_LIMIT = 16 * 1024
+PUBLICATION_DIAGNOSTIC_LIMIT = 16 * 1024
+FLAT_FILES_PUBLICATION_DENIED = "flat_files_publication_denied"
 ACCESS_CHALLENGE_RE = re.compile(
     r"<form\b|<input\b|\b(?:authenticat\w*|(?:un)?authori[sz]\w*|"
     r"password|log[ _-]?in|sign[ _-]?in|sso|denied|forbidden|blocked|restricted|"
@@ -66,6 +70,24 @@ ACCESS_CHALLENGE_RE = re.compile(
     r"turnstile|recaptcha|hcaptcha|cdn-cgi|cf-chl|challenge(?:-platform)?|"
     r"enable\s+(?:javascript|cookies)|javascript\s+(?:is\s+)?required|"
     r"configuration\s+error|misconfigur\w*)\b",
+    re.IGNORECASE,
+)
+PUBLICATION_CHALLENGE_RE = re.compile(
+    r"\b(?:authenticat\w*|(?:un)?authori[sz]\w*|credentials?|password|"
+    r"log[ _-]?in|sign[ _-]?in|sso|oauth\w*|saml\w*|401|407|"
+    r"captcha|verify\s+(?:you|that)|checking\s+(?:your\s+)?browser|"
+    r"just\s+a\s+moment|are\s+you\s+(?:a\s+)?(?:human|robot)|"
+    r"(?:bot|browser|security)\s+(?:check|challenge|detection|protection)|access\s+challenge|"
+    r"turnstile|recaptcha|hcaptcha|cdn-cgi|cf-chl|"
+    r"enable\s+(?:javascript|cookies)|javascript\s+(?:is\s+)?required|"
+    r"request\s+(?:was\s+)?blocked|web\s+application\s+firewall|"
+    r"configuration\s+error|misconfigur\w*|unable\s+to\s+read\s+\S*htaccess)\b"
+    r"|http-equiv\s*=\s*['\"]?refresh\b",
+    re.IGNORECASE,
+)
+SERVER_DENIAL_RE = re.compile(
+    r"\byou (?:do not|don't) have permission to access\b|"
+    r"\baccess to (?:this|the requested) resource (?:is|has been) denied\b",
     re.IGNORECASE,
 )
 
@@ -126,11 +148,16 @@ class SourceFormatError(RuntimeError):
     """Raised when an official UK-AIR response is structurally incompatible."""
 
 
+class MissingSiteCsvLinks(SourceFormatError):
+    """The official flat-files page listed no CSV links for the requested site."""
+
+
 class SourceAcquisitionUnavailable(RuntimeError):
     """An official source request exhausted its bounded temporary-failure retries."""
 
     def __init__(
-        self, url: str, failure_class: str, attempts: int, http_status: Optional[int] = None
+        self, url: str, failure_class: str, attempts: int, http_status: Optional[int] = None,
+        *, site_ref: Optional[str] = None,
     ) -> None:
         parsed = urlparse(url)
         # Keep diagnostics bounded and omit query/user information.
@@ -138,9 +165,11 @@ class SourceAcquisitionUnavailable(RuntimeError):
         self.failure_class = failure_class
         self.attempts = attempts
         self.http_status = http_status
+        self.site_ref = site_ref
         detail = f"HTTP {http_status}" if http_status is not None else failure_class
+        site = f" for {site_ref}" if site_ref else ""
         super().__init__(
-            f"UK-AIR source unavailable ({detail}) after {attempts} attempts: "
+            f"UK-AIR source unavailable{site} ({detail}) after {attempts} attempts: "
             f"{self.source_url}"
         )
 
@@ -397,6 +426,16 @@ def catalogue_request_url(
     return resolved
 
 
+def is_black_carbon_catalogue_search(url: str) -> bool:
+    requested = urlparse(url)
+    authorised = urlparse(DEFAULT_SEARCH_URL)
+    return (
+        requested.path == authorised.path
+        and sorted(parse_qsl(requested.query, keep_blank_values=True))
+        == sorted(parse_qsl(authorised.query, keep_blank_values=True))
+    )
+
+
 def check_catalogue_response_metadata(response: requests.Response) -> None:
     if any(name in response.headers for name in (
         "WWW-Authenticate", "Proxy-Authenticate", "Refresh", "CF-Mitigated"
@@ -429,13 +468,7 @@ def request_catalogue_search(
 ) -> Tuple[requests.Response, bool]:
     """Follow at most two validated same-origin hops; never auto-follow a target."""
     current_url = catalogue_request_url(url)
-    requested = urlparse(current_url)
-    authorised = urlparse(DEFAULT_SEARCH_URL)
-    eligible = (
-        requested.path == authorised.path
-        and sorted(parse_qsl(requested.query, keep_blank_values=True))
-        == sorted(parse_qsl(authorised.query, keep_blank_values=True))
-    )
+    eligible = is_black_carbon_catalogue_search(current_url)
     for redirects in range(3):
         response = session.get(
             current_url, timeout=timeout, allow_redirects=False, stream=True
@@ -491,30 +524,42 @@ def request_with_retry(
     timeout: int,
     retries: int,
     catalogue_search: bool = False,
+    flat_files_site_ref: Optional[str] = None,
+    publication_probe_url: Optional[str] = None,
 ) -> requests.Response:
     if not is_official_source_url(url):
         raise SourceFormatError("Reference acquisition requires an official HTTPS UK-AIR URL")
     endpoint = f"{UK_AIR_BASE_URL}{urlparse(url).path[:200]}"
+    publication_denials = 0
     for attempt in range(1, retries + 1):
         status = None
         try:
             maintenance_redirect = False
             if catalogue_search:
                 response, maintenance_redirect = request_catalogue_search(session, url, timeout=timeout)
+            elif flat_files_site_ref is not None:
+                response = request_direct_source(session, url, timeout=timeout)
             else:
                 response = session.get(url, timeout=timeout)
-            if not is_official_source_url(response.url):
-                raise SourceFormatError("UK-AIR acquisition redirected outside the official source")
-            status = response.status_code
-            if maintenance_redirect:
-                failure_class = "maintenance_redirect"
-            elif status not in RETRYABLE_HTTP_STATUSES:
-                if status >= 400:
-                    raise RuntimeError(f"Non-retryable UK-AIR HTTP {status}: {endpoint}")
-                return response
-            else:
-                failure_class = f"http_{status}" if status < 500 else "http_5xx"
-            response.close()
+            with response:
+                if not is_official_source_url(response.url):
+                    raise SourceFormatError("UK-AIR acquisition redirected outside the official source")
+                status = response.status_code
+                if maintenance_redirect:
+                    failure_class = "maintenance_redirect"
+                elif flat_files_site_ref and publication_probe_url and corroborate_publication_denial(
+                    session, response, flat_files_site_ref, publication_probe_url, timeout=timeout
+                ):
+                    failure_class = FLAT_FILES_PUBLICATION_DENIED
+                    publication_denials += 1
+                    status = 403  # Status of the corroborating annual file.
+                elif status not in RETRYABLE_HTTP_STATUSES:
+                    if status >= 400:
+                        raise RuntimeError(f"Non-retryable UK-AIR HTTP {status}: {endpoint}")
+                    response.content  # Keep normal page reads inside the retry boundary.
+                    return response
+                else:
+                    failure_class = f"http_{status}" if status < 500 else "http_5xx"
         except (requests.Timeout, requests.ConnectionError) as exc:
             # TLS/proxy configuration errors are not evidence of a temporary source outage.
             if isinstance(exc, (requests.exceptions.SSLError, requests.exceptions.ProxyError)):
@@ -527,12 +572,25 @@ def request_with_retry(
             )
         except requests.RequestException as exc:
             raise RuntimeError(f"Non-retryable UK-AIR {type(exc).__name__}: {endpoint}") from exc
-        LOG.warning(
-            "UK-AIR request failed (%s/%s, %s, HTTP %s): %s",
-            attempt, retries, failure_class, status, endpoint,
-        )
+        if failure_class == FLAT_FILES_PUBLICATION_DENIED:
+            LOG.warning(
+                "UK-AIR flat-files acquisition failed for %s (%s/%s, %s, corroborating HTTP %s)",
+                flat_files_site_ref, attempt, retries, failure_class, status,
+            )
+        else:
+            LOG.warning(
+                "UK-AIR request failed (%s/%s, %s, HTTP %s): %s",
+                attempt, retries, failure_class, status, endpoint,
+            )
         if attempt == retries:
-            raise SourceAcquisitionUnavailable(endpoint, failure_class, attempt, status)
+            if publication_denials and publication_denials != attempt:
+                raise RuntimeError(
+                    f"Inconsistent UK-AIR flat-files publication denial evidence for {flat_files_site_ref}"
+                )
+            raise SourceAcquisitionUnavailable(
+                endpoint, failure_class, attempt, status,
+                site_ref=flat_files_site_ref if publication_denials else None,
+            )
         # No Retry-After override: remote headers cannot extend this bounded backoff.
         time.sleep(min(8.0, float(2 ** min(attempt - 1, 3))))
     raise AssertionError("unreachable")
@@ -693,7 +751,7 @@ def parse_property_support_html(
         if filename.upper().startswith(prefix) and filename.lower().endswith(".csv"):
             site_files.add(filename)
     if not site_files:
-        raise SourceFormatError(
+        raise MissingSiteCsvLinks(
             f"Official flat-files page for {site_ref} exposed no site CSV links"
         )
 
@@ -716,15 +774,142 @@ def parse_property_support_html(
     return frozenset(supported), supporting_files
 
 
+def request_direct_source(
+    session: requests.Session, url: str, *, timeout: int
+) -> requests.Response:
+    if not is_official_source_url(url):
+        raise SourceFormatError("Direct acquisition requires an official HTTPS UK-AIR URL")
+
+    def validate_response(response: requests.Response, **_kwargs: Any) -> None:
+        # Requests prepares the next redirect even with allow_redirects=False.
+        # Reject it before that code can read the redirect body.
+        if (
+            response.history
+            or response.request is None
+            or response.request.url != url
+            or response.url != url
+            or "Location" in response.headers
+            or 300 <= response.status_code < 400
+        ):
+            response.close()
+            raise SourceFormatError("Unexpected UK-AIR flat-files or annual-file request destination")
+
+    return session.get(
+        url, timeout=timeout, allow_redirects=False, stream=True,
+        hooks={"response": validate_response},
+    )
+
+
+def publication_media_type(response: requests.Response) -> str:
+    return response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+
+
+def publication_visible_text(text: str) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", text)).split())
+
+
+def publication_html_body(text: str) -> str:
+    document = re.sub(
+        r"<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>", "", text, flags=re.I | re.S
+    )
+    if re.search(r"<!--|<(?:script|style)\b", document, re.I):
+        return ""
+    match = re.fullmatch(
+        r"\s*(?:<!doctype\s+html\b[^<>]*>\s*)?<html\b[^<>]*>.*?"
+        r"<body\b[^<>]*>(.*)</body\s*>\s*</html\s*>\s*",
+        document, re.I | re.S,
+    )
+    return publication_visible_text(match.group(1)) if match else ""
+
+
+def publication_has_challenge(response: requests.Response, text: str, visible: str) -> bool:
+    return any(name in response.request.headers for name in (
+        "Authorization", "Proxy-Authorization"
+    )) or any(name in response.headers for name in (
+        "WWW-Authenticate", "Proxy-Authenticate", "Refresh", "CF-Mitigated"
+    )) or any(
+        PUBLICATION_CHALLENGE_RE.search(f"{name}: {value}")
+        for name, value in response.headers.items()
+    ) or bool(
+        PUBLICATION_CHALLENGE_RE.search(html.unescape(text))
+        or PUBLICATION_CHALLENGE_RE.search(visible)
+    )
+
+
+def ordinary_publication_denial(response: requests.Response) -> bool:
+    media_type = publication_media_type(response)
+    if response.status_code != 403 or media_type not in (
+        "text/html", "application/xhtml+xml", "text/plain"
+    ):
+        return False
+    try:
+        body = response.raw.read(PUBLICATION_DIAGNOSTIC_LIMIT, decode_content=True)
+        if not body or len(body) >= PUBLICATION_DIAGNOSTIC_LIMIT:
+            return False  # A potentially truncated response cannot exclude a challenge.
+        text = body.decode("utf-8-sig")
+    except (UnicodeDecodeError, Urllib3HTTPError, OSError):
+        return False
+    visible = publication_visible_text(text) if media_type == "text/plain" else publication_html_body(text)
+    if (
+        not visible
+        or re.search(r"<(?:form|input)\b", text, re.I)
+        or publication_has_challenge(response, text, visible)
+    ):
+        return False
+    return bool(
+        SERVER_DENIAL_RE.search(visible)
+        or re.search(r"^(?:403\s+)?Forbidden\s+(?:Apache(?:/\S+)? Server\b|nginx\b)", visible, re.I)
+    )
+
+
+def corroborate_publication_denial(
+    session: requests.Session,
+    page: requests.Response,
+    site_ref: str,
+    probe_url: str,
+    *,
+    timeout: int,
+) -> bool:
+    if page.status_code == 200:
+        text = page.text
+        try:
+            parse_property_support_html(text, site_ref)
+        except MissingSiteCsvLinks:
+            visible = publication_html_body(text)
+            if (
+                publication_media_type(page) not in ("text/html", "application/xhtml+xml")
+                or not visible
+                or publication_has_challenge(page, text, visible)
+            ):
+                return False
+        else:
+            return False
+    elif not ordinary_publication_denial(page):
+        return False
+
+    try:
+        with request_direct_source(session, probe_url, timeout=timeout) as probe:
+            return ordinary_publication_denial(probe)
+    except requests.RequestException as exc:
+        # Probe transport errors cannot become an independent retryable source failure.
+        raise RuntimeError(
+            f"UK-AIR annual-file corroboration failed for {site_ref} ({type(exc).__name__})"
+        ) from None
+
+
 def discover_property_support(
     session: requests.Session,
     site_ref: str,
     *,
     timeout: int,
     retries: int,
+    publication_probe_url: Optional[str] = None,
 ) -> Tuple[frozenset[str], Dict[str, Tuple[str, ...]]]:
     url = f"{FLAT_FILES_URL}?site_id={site_ref}"
-    response = request_with_retry(session, url, timeout=timeout, retries=retries)
+    response = request_with_retry(
+        session, url, timeout=timeout, retries=retries,
+        flat_files_site_ref=site_ref, publication_probe_url=publication_probe_url,
+    )
     return parse_property_support_html(response.text, site_ref)
 
 
@@ -1023,6 +1208,33 @@ def owned_row_matches(existing: Mapping[str, Any], expected: Mapping[str, Any]) 
     return all(existing.get(key) == value for key, value in expected.items())
 
 
+def retained_annual_file_url(
+    station: CatalogueStation, site_ref: str, bridge: Optional[Mapping[str, Any]]
+) -> Optional[str]:
+    if (
+        not station.relevant or not bridge or bridge.get("uk_air_ref") != station.uk_air_ref
+        or bridge.get("site_ref") != site_ref
+    ):
+        return None
+    try:
+        files = validated_retained_bridge_files(bridge, station.uk_air_ref, site_ref)
+    except (RuntimeError, ValueError):
+        # Ineligible for probing. A healthy refresh can still rebuild the bridge.
+        return None
+
+    current_year = datetime.now(timezone.utc).year
+    candidates = []
+    for code, filenames in files.items():
+        prefix = f"{site_ref}_{PROPERTY_CONFIG[code]['filename_token']}_"
+        for filename in filenames:
+            # The validator proved the suffix contains its four-digit source year.
+            year = int(filename[-8:-4])
+            if year <= current_year and filename == f"{prefix}{year}.csv":
+                candidates.append((year, filename))
+    most_recent = max(candidates, default=None)
+    return f"{ANNUAL_FILES_URL}/{most_recent[1]}" if most_recent else None
+
+
 def plan_source_evidence(
     session: requests.Session,
     relevant: Sequence[CatalogueStation],
@@ -1031,14 +1243,16 @@ def plan_source_evidence(
     *,
     timeout: int,
     retries: int,
+    allow_publication_probe: bool = False,
 ) -> Tuple[List[PlannedStation], Dict[str, int]]:
     planned: List[PlannedStation] = []
     counts = {"existing_site_ref_reused": 0, "site_ref_newly_discovered": 0, "unresolved_site_ref": 0}
     for index, station in enumerate(relevant, start=1):
         LOG.info("Resolving Black Carbon source evidence %s/%s: %s", index, len(relevant), station.uk_air_ref)
+        bridge = bridge_rows.get(station.uk_air_ref)
         site_ref = choose_existing_site_ref(
             station.uk_air_ref,
-            bridge_rows.get(station.uk_air_ref),
+            bridge,
             sos_rows.get(station.uk_air_ref),
         )
         if site_ref is None:
@@ -1054,8 +1268,12 @@ def plan_source_evidence(
         supported: frozenset[str] = frozenset()
         supporting_files: Dict[str, Tuple[str, ...]] = {}
         if site_ref.site_ref:
+            publication_probe_url = None
+            if allow_publication_probe:
+                publication_probe_url = retained_annual_file_url(station, site_ref.site_ref, bridge)
             supported, supporting_files = discover_property_support(
-                session, site_ref.site_ref, timeout=timeout, retries=retries
+                session, site_ref.site_ref, timeout=timeout, retries=retries,
+                publication_probe_url=publication_probe_url,
             )
         planned.append(
             PlannedStation(station, site_ref, supported, supporting_files)
@@ -1087,6 +1305,58 @@ def retained_reference_rows(query: Any, context: str) -> List[Dict[str, Any]]:
         found.extend(rows)
         if len(rows) < PAGE_SIZE:
             return found
+
+
+def validated_retained_bridge_files(
+    bridge: Mapping[str, Any], ref: str, site_ref: Optional[str]
+) -> Dict[str, List[str]]:
+    payload = bridge.get("raw_payload")
+    if not isinstance(payload, dict) or not isinstance(payload.get("catalogue_row"), dict):
+        raise RuntimeError("Retained Black Carbon source evidence is missing")
+    source_row = payload["catalogue_row"]
+    if (
+        normalize_uka(source_row.get("UK-AIR ID")) != ref
+        or not has_black_carbon_membership(split_networks(source_row.get("Networks")))
+        or not clean_str(source_row.get("Site Name"))
+        or not is_official_source_url(str(payload.get("catalogue_source_url") or ""))
+        or not clean_str(payload.get("site_ref_provenance"))
+    ):
+        raise RuntimeError("Invalid retained Black Carbon catalogue evidence")
+    snapshot = datetime.fromisoformat(
+        str(bridge.get("source_snapshot_at") or "").replace("Z", "+00:00")
+    )
+    if snapshot.tzinfo is None:
+        raise RuntimeError("Retained Black Carbon source snapshot lacks a timezone")
+    if site_ref and (
+        bridge.get("site_ref") != site_ref
+        or not is_official_source_url(str(bridge.get("site_ref_source_url") or ""))
+        or not clean_str(bridge.get("site_ref_source_checked_at"))
+    ):
+        raise RuntimeError("Retained Black Carbon routing provenance is missing/invalid")
+    supported = payload.get("supported_properties")
+    files = payload.get("supporting_files")
+    if (
+        not isinstance(supported, list)
+        or any(not isinstance(code, str) or code not in PROPERTY_CONFIG for code in supported)
+        or len(set(supported)) != len(supported)
+        or not isinstance(files, dict)
+        or set(files) != set(supported)
+        or (supported and not site_ref)
+    ):
+        raise RuntimeError("Retained Black Carbon property evidence is missing/invalid")
+    for code in supported:
+        token = re.escape(PROPERTY_CONFIG[code]["filename_token"])
+        pattern = rf"{re.escape(site_ref)}_{token}_([0-9]{{4}})\.csv"
+        if not isinstance(files[code], list) or not files[code]:
+            raise RuntimeError("Retained Black Carbon supporting files are missing")
+        for filename in files[code]:
+            match = (
+                re.fullmatch(pattern, filename, re.IGNORECASE)
+                if isinstance(filename, str) else None
+            )
+            if not match or int(match.group(1)) < SUPPORTED_FROM.year:
+                raise RuntimeError("Invalid retained Black Carbon supporting file identity")
+    return files
 
 
 def verify_retained_reference_state(
@@ -1160,52 +1430,8 @@ def verify_retained_reference_state(
         # Retaining a bridge must not conceal contradictory authoritative mappings.
         choose_existing_site_ref(ref, bridge, sos_rows.get(ref))
         site_ref = normalize_site_ref(bridge.get("site_ref"))
-        payload = bridge.get("raw_payload")
-        if not isinstance(payload, dict) or not isinstance(payload.get("catalogue_row"), dict):
-            raise RuntimeError("Retained Black Carbon source evidence is missing")
-        source_row = payload["catalogue_row"]
-        if (
-            normalize_uka(source_row.get("UK-AIR ID")) != ref
-            or not has_black_carbon_membership(split_networks(source_row.get("Networks")))
-            or not clean_str(source_row.get("Site Name"))
-            or not is_official_source_url(str(payload.get("catalogue_source_url") or ""))
-            or not clean_str(payload.get("site_ref_provenance"))
-        ):
-            raise RuntimeError("Invalid retained Black Carbon catalogue evidence")
-        snapshot = datetime.fromisoformat(
-            str(bridge.get("source_snapshot_at") or "").replace("Z", "+00:00")
-        )
-        if snapshot.tzinfo is None:
-            raise RuntimeError("Retained Black Carbon source snapshot lacks a timezone")
-        if site_ref and (
-            bridge.get("site_ref") != site_ref
-            or not is_official_source_url(str(bridge.get("site_ref_source_url") or ""))
-            or not clean_str(bridge.get("site_ref_source_checked_at"))
-        ):
-            raise RuntimeError("Retained Black Carbon routing provenance is missing/invalid")
-        supported = payload.get("supported_properties")
-        files = payload.get("supporting_files")
-        if (
-            not isinstance(supported, list)
-            or any(not isinstance(code, str) or code not in PROPERTY_CONFIG for code in supported)
-            or len(set(supported)) != len(supported)
-            or not isinstance(files, dict)
-            or set(files) != set(supported)
-            or (supported and not site_ref)
-        ):
-            raise RuntimeError("Retained Black Carbon property evidence is missing/invalid")
-        for code in supported:
-            token = re.escape(PROPERTY_CONFIG[code]["filename_token"])
-            pattern = rf"{re.escape(site_ref)}_{token}_([0-9]{{4}})\.csv"
-            if not isinstance(files[code], list) or not files[code]:
-                raise RuntimeError("Retained Black Carbon supporting files are missing")
-            for filename in files[code]:
-                match = (
-                    re.fullmatch(pattern, filename, re.IGNORECASE)
-                    if isinstance(filename, str) else None
-                )
-                if not match or int(match.group(1)) < SUPPORTED_FROM.year:
-                    raise RuntimeError("Invalid retained Black Carbon supporting file identity")
+        files = validated_retained_bridge_files(bridge, ref, site_ref)
+        for code in files:
             expected_refs.add(timeseries_ref(ref, code))
         by_station[station_id] = bridge
     if set(by_station) != set(stations) or not expected_refs:
@@ -1284,11 +1510,15 @@ def run_refresh(args: argparse.Namespace) -> Dict[str, Any]:
             sos_rows,
             timeout=args.timeout,
             retries=args.retries,
+            allow_publication_probe=(
+                not (args.catalogue_csv or args.csv_url)
+                and is_black_carbon_catalogue_search(args.search_url)
+            ),
         )
     except SourceAcquisitionUnavailable as exc:
         verify_retained_reference_state(schemas, relevant)
         raise RetainedReferenceSourceUnavailable(
-            exc.source_url, exc.failure_class, exc.attempts, exc.http_status
+            exc.source_url, exc.failure_class, exc.attempts, exc.http_status, site_ref=exc.site_ref
         ) from exc
     metadata = resolve_metadata(schemas)
     connector_id = int(metadata["connector"]["id"])
@@ -1503,6 +1733,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "source_url": exc.source_url,
             "attempts": exc.attempts,
             **({"http_status": exc.http_status} if exc.http_status is not None else {}),
+            **({"site_ref": exc.site_ref} if exc.site_ref is not None else {}),
             "reference_state_retained": True,
         })
         if os.getenv("GITHUB_OUTPUT"):
