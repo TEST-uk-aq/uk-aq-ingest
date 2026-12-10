@@ -346,7 +346,8 @@ async function runJob(
   if (currentTaskName) {
     childEnv.BLONDON_COMMUNITIES_CURRENT_TASK_NAME = currentTaskName;
   }
-  const child = new Deno.Command(Deno.execPath(), {
+  const denoExecutable = Deno.execPath();
+  const child = new Deno.Command(denoExecutable, {
     args: [
       "run",
       "--cached-only",
@@ -354,7 +355,8 @@ async function runJob(
       "--no-prompt",
       "--allow-env",
       "--allow-net",
-      "--allow-run=deno",
+      // The job starts with a cleared environment and cannot resolve a command name here.
+      `--allow-run=${denoExecutable}`,
       RUN_JOB_SCRIPT,
       evidenceId,
       String(controllerInvocation),
