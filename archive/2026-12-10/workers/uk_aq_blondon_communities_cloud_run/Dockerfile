@@ -1,0 +1,54 @@
+FROM denoland/deno:2.9.8@sha256:a0d88a7fcbd44f062cba2748e19df67d30290ad12aa203c7c1e0b12462c483f0
+
+# The protected candidate deploy gate remains closed pending a runtime isolation fix.
+
+WORKDIR /app
+
+COPY deno.json /app/deno.json
+
+# Cloud Run service runner
+COPY workers/uk_aq_blondon_communities_cloud_run/run_job.ts /app/workers/uk_aq_blondon_communities_cloud_run/run_job.ts
+COPY workers/uk_aq_blondon_communities_cloud_run/run_service.ts /app/workers/uk_aq_blondon_communities_cloud_run/run_service.ts
+COPY workers/uk_aq_blondon_communities_cloud_run/observs_publish_broker.ts /app/workers/uk_aq_blondon_communities_cloud_run/observs_publish_broker.ts
+COPY workers/shared/dropbox_error_log.ts /app/workers/shared/dropbox_error_log.ts
+
+# Reuse existing BL ingest implementation + shared helpers.
+COPY supabase/functions/ingest_breathelondon/index.ts /app/runtime/ingest_blondon_communities/index.ts
+COPY supabase/functions/ingest_breathelondon/breathelondon_database.ts /app/runtime/ingest_blondon_communities/breathelondon_database.ts
+COPY supabase/functions/ingest_breathelondon/performance_diagnostics.ts /app/runtime/ingest_blondon_communities/performance_diagnostics.ts
+# index.ts is copied to /app/runtime/ingest_blondon_communities, so its
+# ../../../shared import resolves to /shared inside the image.
+COPY shared/blondon_communities_reference.mjs /shared/blondon_communities_reference.mjs
+COPY supabase/functions/_shared/retention.mjs /app/runtime/_shared/retention.mjs
+COPY supabase/functions/_shared/cache.ts /app/runtime/_shared/cache.ts
+COPY supabase/functions/_shared/fetch_egress_patch.ts /app/runtime/_shared/fetch_egress_patch.ts
+COPY supabase/functions/_shared/egress_metrics.ts /app/runtime/_shared/egress_metrics.ts
+COPY supabase/functions/_shared/service_egress_metrics.ts /app/runtime/_shared/service_egress_metrics.ts
+COPY supabase/functions/_shared/observs_client.ts /app/runtime/_shared/observs_client.ts
+COPY supabase/functions/_shared/ingestdb_observation_writer.mjs /app/runtime/_shared/ingestdb_observation_writer.mjs
+COPY supabase/functions/_shared/ingest_retention.ts /app/runtime/_shared/ingest_retention.ts
+COPY supabase/functions/_shared/fetch_egress_patch.ts /app/supabase/functions/_shared/fetch_egress_patch.ts
+COPY supabase/functions/_shared/egress_metrics.ts /app/supabase/functions/_shared/egress_metrics.ts
+COPY supabase/functions/_shared/service_egress_metrics.ts /app/supabase/functions/_shared/service_egress_metrics.ts
+
+ENV PORT=8000
+ENV BLONDON_COMMUNITIES_LOCAL_PORT=8000
+ENV DENO_DIR=/deno-dir
+
+RUN deno cache \
+  --no-config \
+  --no-lock \
+  /app/runtime/ingest_blondon_communities/index.ts \
+  /app/runtime/ingest_blondon_communities/breathelondon_database.ts \
+  /app/workers/uk_aq_blondon_communities_cloud_run/run_job.ts \
+  /app/workers/uk_aq_blondon_communities_cloud_run/run_service.ts
+
+RUN test -f /app/uk_aq_approved_graph.json || deno info --json --no-config --no-lock \
+  /app/runtime/ingest_blondon_communities/index.ts > /app/uk_aq_approved_graph.json
+
+RUN deno info --json --no-config --no-lock \
+  /app/runtime/ingest_blondon_communities/index.ts > /tmp/uk_aq_candidate_graph.json && \
+  deno eval --no-config --no-lock \
+  'const read = (path) => JSON.parse(Deno.readTextFileSync(path)); const baseline = read("/app/uk_aq_approved_graph.json"); const candidate = read("/tmp/uk_aq_candidate_graph.json"); if (!Array.isArray(baseline.modules) || !Array.isArray(candidate.modules) || baseline.modules.length === 0 || candidate.modules.length === 0 || candidate.modules.some((item) => !new Set(baseline.modules.map((entry) => entry.specifier)).has(item.specifier) || item.error)) throw new Error("Candidate import graph exceeds reviewed baseline or contains errors");'
+
+CMD ["deno", "run", "--cached-only", "--no-config", "--no-prompt", "--allow-env", "--allow-net", "--allow-run=deno,sh", "/app/workers/uk_aq_blondon_communities_cloud_run/run_service.ts"]

@@ -18,6 +18,7 @@ from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Requ
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 OP_ID = re.compile(r"[0-9a-f]{32}\Z")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
+DENO_BASE_IMAGE = re.compile(r"denoland/deno:2\.9\.9@sha256:[0-9a-f]{64}\Z")
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
 BRANCH = re.compile(r"overnight/[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
 SOURCE_KEY = "uk-aq-candidate-source"
@@ -98,7 +99,7 @@ def read_request(path=None):
     if fields["class"] == "deploy":
         allowed |= {"publish_sha256", "base_image"}
         require(re.fullmatch(r"[0-9a-f]{64}", scope.get("publish_sha256", "")), "Pin the approved publication configuration")
-        require(re.fullmatch(r"denoland/deno:2\.9\.8@sha256:[0-9a-f]{64}", scope.get("base_image", "")),
+        require(DENO_BASE_IMAGE.fullmatch(scope.get("base_image", "")),
                 "Pin the reviewed Deno base image")
     if fields["class"] == "rollback":
         allowed.add("restore_confirmed_candidate")
@@ -121,9 +122,9 @@ def read_request(path=None):
         require(revision(fields.get("rollback_to")) and fields["rollback_to"] != fields["candidate_revision"],
                 "Rollback needs a distinct recorded source revision")
     if fields["class"] == "deploy":
-        # The reviewed Deno 2.9.8 runtime has a reported permission bypass.
-        # Do not admit editable source until a patched runtime or independently
-        # enforced OS boundary has been reviewed and this gate is replaced.
+        # Upstream fixes and ordinary permission checks do not establish that
+        # editable source is isolated. Keep this gate until the hosted boundary
+        # has sufficient independent security assurance.
         raise Refused("Hosted candidate deployment is disabled pending a reviewed runtime isolation fix")
     return fields
 
@@ -585,7 +586,7 @@ def checkout_context(path, operation, destination, seed):
     base = os.environ.get("BASE_IMAGE", "")
     require(base == operation["scope"]["base_image"]
             and recipe.splitlines()[0] == "FROM " + base
-            and re.fullmatch(r"denoland/deno:2\.9\.8@sha256:[0-9a-f]{64}", base),
+            and DENO_BASE_IMAGE.fullmatch(base),
             "Pin the reviewed immutable Deno base image digest")
     write_context(path, reviewed, seed, recipe, base)
     write_context(path, operation["candidate_revision"], destination, recipe, "communities-candidate-dependencies:local")

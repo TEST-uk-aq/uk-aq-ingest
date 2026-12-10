@@ -1,6 +1,6 @@
-FROM denoland/deno:2.9.8@sha256:a0d88a7fcbd44f062cba2748e19df67d30290ad12aa203c7c1e0b12462c483f0
+FROM denoland/deno:2.9.9@sha256:e67caa938875cd44bfa65eb1eca61b5a3f8468da63180d0bdbec293523af3458
 
-# The protected candidate deploy gate remains closed pending a runtime isolation fix.
+# The protected candidate deploy gate remains closed pending independent runtime isolation assurance.
 
 WORKDIR /app
 
