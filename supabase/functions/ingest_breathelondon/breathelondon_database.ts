@@ -1,5 +1,9 @@
 import postgres from "npm:postgres@3.4.7";
-import { performanceNow, recordDatabaseOperation } from "./performance_diagnostics.ts";
+import {
+  performanceNow,
+  recordCheckpointTransactionStages,
+  recordDatabaseOperation,
+} from "./performance_diagnostics.ts";
 
 export type CommunitiesCompactObservationRpcArgsV1 = {
   timeseries_ids: number[];
@@ -333,12 +337,21 @@ export async function updateCommunitiesLastValuesViaDatabase(
 
 type CheckpointOperation = "station" | "timeseries";
 
+function checkpointTimingNow(): number {
+  try {
+    return performanceNow();
+  } catch {
+    return NaN;
+  }
+}
+
 async function upsertCommunitiesCheckpointViaDatabase(
   operation: CheckpointOperation,
   payload: Record<string, unknown> | Record<string, unknown>[],
   expectedCount: number,
 ): Promise<number> {
   const diagnosticStarted = performanceNow();
+  const category = operation === "station" ? "station_checkpoints" : "species_checkpoints";
   let queueMs = 0;
   let failed = false;
   // Share the observation client's queue, but commit each checkpoint invocation
@@ -354,23 +367,30 @@ async function upsertCommunitiesCheckpointViaDatabase(
   let timeoutId: ReturnType<typeof setTimeout> | undefined;
   try {
     const sql = getCommunitiesDatabaseClient();
+    let callbackEntered = NaN;
+    let setLocalCompleted = NaN;
+    let rpcCompleted = NaN;
+    const transactionStarted = checkpointTimingNow();
     const query = sql.begin(async (transaction) => {
+      callbackEntered = checkpointTimingNow();
       await transaction.unsafe(
         `set local statement_timeout = '${STATEMENT_TIMEOUT_MS}ms'`,
       );
+      setLocalCompleted = checkpointTimingNow();
       const jsonPayload = payload as Parameters<typeof transaction.json>[0];
-      if (operation === "station") {
-        return await transaction<Array<{ checkpoint_rows_upserted: number }>>`
+      const rows = operation === "station"
+        ? await transaction<Array<{ checkpoint_rows_upserted: number }>>`
           select uk_aq_public.uk_aq_rpc_blondon_communities_station_checkpoint_upsert_v1(
             ${transaction.json(jsonPayload)}::jsonb
           ) as checkpoint_rows_upserted
+        `
+        : await transaction<Array<{ checkpoint_rows_upserted: number }>>`
+          select uk_aq_public.uk_aq_rpc_blondon_communities_timeseries_checkpoint_upsert_v1(
+            ${transaction.json(jsonPayload)}::jsonb
+          ) as checkpoint_rows_upserted
         `;
-      }
-      return await transaction<Array<{ checkpoint_rows_upserted: number }>>`
-        select uk_aq_public.uk_aq_rpc_blondon_communities_timeseries_checkpoint_upsert_v1(
-          ${transaction.json(jsonPayload)}::jsonb
-        ) as checkpoint_rows_upserted
-      `;
+      rpcCompleted = checkpointTimingNow();
+      return rows;
     });
     const timeout = new Promise<never>((_resolve, reject) => {
       timeoutId = setTimeout(
@@ -384,6 +404,7 @@ async function upsertCommunitiesCheckpointViaDatabase(
       );
     });
     const rows = await Promise.race([query, timeout]);
+    const transactionCompleted = checkpointTimingNow();
     const count = Number(rows[0]?.checkpoint_rows_upserted);
     if (
       rows.length !== 1 || !Number.isInteger(count) || count !== expectedCount
@@ -392,6 +413,12 @@ async function upsertCommunitiesCheckpointViaDatabase(
         `Communities ${operation} checkpoint database write returned an unexpected row count.`,
       );
     }
+    recordCheckpointTransactionStages(
+      category,
+      setLocalCompleted - callbackEntered,
+      rpcCompleted - setLocalCompleted,
+      (callbackEntered - transactionStarted) + (transactionCompleted - rpcCompleted),
+    );
     return count;
   } catch (error) {
     failed = true;
@@ -404,7 +431,7 @@ async function upsertCommunitiesCheckpointViaDatabase(
       clearTimeout(timeoutId);
     }
     releaseOperation();
-    recordDatabaseOperation(operation === "station" ? "station_checkpoints" : "species_checkpoints", diagnosticStarted, queueMs, failed);
+    recordDatabaseOperation(category, diagnosticStarted, queueMs, failed);
   }
 }
 

@@ -16,12 +16,26 @@ export type Operation = {
   failed: number;
 };
 export type DatabaseOperation = Operation & { queue_ms: number; execution_ms: number };
+type CheckpointDatabaseOperation = DatabaseOperation & {
+  transaction_stages: {
+    samples: number;
+    set_local_ms: number;
+    rpc_ms: number;
+    driver_managed_ms: number;
+  };
+};
 
 function operation(): Operation {
   return { calls: 0, total_ms: 0, max_ms: 0, failed: 0 };
 }
 function databaseOperation(): DatabaseOperation {
   return { ...operation(), queue_ms: 0, execution_ms: 0 };
+}
+function checkpointDatabaseOperation(): CheckpointDatabaseOperation {
+  return {
+    ...databaseOperation(),
+    transaction_stages: { samples: 0, set_local_ms: 0, rpc_ms: 0, driver_managed_ms: 0 },
+  };
 }
 
 export type PerformanceDiagnostics = {
@@ -37,8 +51,8 @@ export type PerformanceDiagnostics = {
   database: {
     timeseries_references: DatabaseOperation;
     observations: DatabaseOperation;
-    species_checkpoints: DatabaseOperation;
-    station_checkpoints: DatabaseOperation;
+    species_checkpoints: CheckpointDatabaseOperation;
+    station_checkpoints: CheckpointDatabaseOperation;
     latest_values: DatabaseOperation;
   };
   source_api: Operation & { retries: number; backoff_ms: number; total_with_backoff_ms: number };
@@ -64,8 +78,8 @@ export function withPerformanceDiagnostics<T>(run: () => Promise<T>): Promise<T>
     database: {
       timeseries_references: databaseOperation(),
       observations: databaseOperation(),
-      species_checkpoints: databaseOperation(),
-      station_checkpoints: databaseOperation(),
+      species_checkpoints: checkpointDatabaseOperation(),
+      station_checkpoints: checkpointDatabaseOperation(),
       latest_values: databaseOperation(),
     },
     source_api: { ...operation(), retries: 0, backoff_ms: 0, total_with_backoff_ms: 0 },
@@ -150,6 +164,28 @@ export function recordSourceCycle(started: number): void {
   } catch { /* diagnostics are best effort */ }
 }
 
+// Sample only fully successful writes so all three totals share a denominator.
+export function recordCheckpointTransactionStages(
+  category: "station_checkpoints" | "species_checkpoints",
+  setLocalMs: number,
+  rpcMs: number,
+  driverManagedMs: number,
+): void {
+  try {
+    const target = context.getStore()?.data.database[category].transaction_stages;
+    if (
+      !target ||
+      !Number.isFinite(setLocalMs) || setLocalMs < 0 ||
+      !Number.isFinite(rpcMs) || rpcMs < 0 ||
+      !Number.isFinite(driverManagedMs) || driverManagedMs < 0
+    ) return;
+    target.samples += 1;
+    target.set_local_ms += setLocalMs;
+    target.rpc_ms += rpcMs;
+    target.driver_managed_ms += driverManagedMs;
+  } catch { /* diagnostics are best effort */ }
+}
+
 export function performanceSnapshot(counts: {
   stations_selected: number; stations_processed: number; timeseries_processed: number;
   observations_upserted: number;
@@ -169,6 +205,12 @@ export function performanceSnapshot(counts: {
       round(op);
       op.queue_ms = Math.round(op.queue_ms);
       op.execution_ms = Math.round(op.execution_ms);
+    }
+    for (const op of [data.database.station_checkpoints, data.database.species_checkpoints]) {
+      const stages = op.transaction_stages;
+      stages.set_local_ms = Math.round(stages.set_local_ms);
+      stages.rpc_ms = Math.round(stages.rpc_ms);
+      stages.driver_managed_ms = Math.round(stages.driver_managed_ms);
     }
     for (const op of [data.source_api, data.postgrest_reads, data.postgrest_writes, data.obsaqidb_forwarding]) round(op);
     data.source_api.backoff_ms = Math.round(data.source_api.backoff_ms);
