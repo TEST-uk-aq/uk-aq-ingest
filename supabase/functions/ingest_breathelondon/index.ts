@@ -2326,17 +2326,14 @@ serve(async (req) => {
                 before.changedIdRefs.length === 0 &&
                 Object.keys(before.validIds).length === timeseriesRows.length &&
                 new Set(Object.values(before.validIds)).size === timeseriesRows.length;
-              const finalRows = reuseInitialReferences
-                ? beforeRows
-                : await fetchTimeseriesRows(connector.id, timeseriesRefs);
-              const stableIds = new Map(
-                beforeRows.map((row) => [String(row.timeseries_ref), Number(row.id)]),
-              );
-              const final = classifyCommunitiesTimeseriesRows(
-                timeseriesRows,
-                finalRows,
-                stableIds,
-              );
+              let final = before;
+              if (!reuseInitialReferences) {
+                const finalRows = await fetchTimeseriesRows(connector.id, timeseriesRefs);
+                const stableIds = new Map(
+                  beforeRows.map((row) => [String(row.timeseries_ref), Number(row.id)]),
+                );
+                final = classifyCommunitiesTimeseriesRows(timeseriesRows, finalRows, stableIds);
+              }
               const timeseriesIdMap = final.validIds;
               const unresolvedTimeseriesRefs = [
                 ...final.missingRefs,
@@ -2400,13 +2397,14 @@ serve(async (req) => {
                 if (!stationId) {
                   continue;
                 }
-                const checkpoint = checkpoints[stationId] ?? {};
-                const previousLastObserved = parseObservationTimestamp(checkpoint.last_observed_at);
-                const previousNextDue = asString(checkpoint.next_due_at);
+                const checkpoint = checkpoints[stationId];
+                const previousLastObserved = parseObservationTimestamp(checkpoint?.last_observed_at);
+                const previousNextDue = asString(checkpoint?.next_due_at);
                 let updatedLastObserved = previousLastObserved ?? null;
                 let nextDueAt = previousNextDue ?? null;
-                let lagSamples = Array.isArray(checkpoint.ingest_lag_samples)
-                  ? checkpoint.ingest_lag_samples.filter((value) => Number.isFinite(value))
+                const storedLagSamples = checkpoint?.ingest_lag_samples;
+                let lagSamples = Array.isArray(storedLagSamples)
+                  ? storedLagSamples.filter(Number.isFinite)
                   : [];
                 let stationLatestObserved = previousLastObserved ?? null;
                 let stationHasNewObservation = false;
@@ -2419,10 +2417,10 @@ serve(async (req) => {
                     continue;
                   }
                   // One recent window per species, never a walk from an old high-water mark.
-                  const speciesCheckpoint = speciesCheckpoints[`${stationId}:${species}`] ?? {};
-                  const prior = parseObservationTimestamp(speciesCheckpoint.last_observed_at);
-                  const polledMs = Date.parse(String(speciesCheckpoint.last_polled_at ?? ""));
-                  const stale = Boolean(speciesCheckpoint.last_error) || !prior || Date.parse(prior) < Date.now() - 6 * 3600_000;
+                  const speciesCheckpoint = speciesCheckpoints[`${stationId}:${species}`];
+                  const prior = parseObservationTimestamp(speciesCheckpoint?.last_observed_at);
+                  const polledMs = Date.parse(String(speciesCheckpoint?.last_polled_at ?? ""));
+                  const stale = Boolean(speciesCheckpoint?.last_error) || !prior || Date.parse(prior) < Date.now() - 6 * 3600_000;
                   const interruptedHours = Number.isFinite(polledMs) ? (Date.now() - polledMs) / 3600_000 + 1 : 24;
                   const recentHours = Math.min(48, Math.max(stale ? 24 : 6, Math.min(windowHours, 24), interruptedHours));
                   const startTime = boundedStart(startDateOverride ?? new Date(now.getTime() - recentHours * 3600_000));
