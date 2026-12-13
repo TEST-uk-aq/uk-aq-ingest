@@ -1163,13 +1163,19 @@ async function main(): Promise<void> {
       const message = error instanceof Error ? error.message : String(error);
       logSummary("server_kill_failed", { error: message });
     }
+    let shutdownTimer: number | undefined;
     try {
       await Promise.race([
         server.status,
-        new Promise((resolve) => setTimeout(resolve, 5000)),
+        new Promise<void>((resolve) => {
+          shutdownTimer = setTimeout(resolve, 5000);
+        }),
       ]);
     } catch {
       // Ignore shutdown race.
+    } finally {
+      // A pending grace timer can keep the job alive after the child exits.
+      if (shutdownTimer !== undefined) clearTimeout(shutdownTimer);
     }
     if (broker) {
       try {
