@@ -1097,7 +1097,7 @@ async function fetchStationCheckpoints(
       "GET",
       "blondon_communities_station_checkpoints",
       {
-        select: "station_id,next_due_at,last_observed_at,ingest_lag_samples,last_polled_at",
+        select: "station_id,next_due_at,last_observed_at,ingest_lag_samples",
         station_id: postgrestIn(chunk),
       },
       undefined,
@@ -1141,7 +1141,7 @@ async function fetchSpeciesCheckpoints(stationIds: number[]) {
   for (const ids of chunk(stationIds, 200)) {
     const { data, error } = await postgrestRequest<Array<Record<string, unknown>>>(
       "GET", "blondon_communities_timeseries_checkpoints",
-      { select: "station_id,species,timeseries_id,last_observed_at,last_polled_at,last_error", station_id: postgrestIn(ids.map(String)) },
+      { select: "station_id,species,last_observed_at,last_polled_at,last_error", station_id: postgrestIn(ids.map(String)) },
       undefined, undefined, UK_AQ_RAW_SCHEMA,
     );
     if (error) throw new Error(`Species checkpoint read failed: ${error.message}`);
