@@ -13,6 +13,15 @@ These mandatory rules apply to all agents, tasks and environments (TEST, LIVE an
 
 These protections take precedence over general search and diagnostic instructions. The cross-system policy is recorded in `system_docs/documentation_contract.md` in TEST System Docs.
 
+## Local UK AQ Luna development workflow
+
+For interactive local/editor development (VS Code and Codex desktop) on registered TEST repositories, prefer the local `uk-aq-luna` MCP for bounded deterministic work: repository inspection, contract/dependency discovery, comparisons, archiving, named structural checks and usage evidence. Discover available tools from MCP; do not duplicate their implementation or repeatedly list capabilities in prompts.
+
+- Follow the authoritative TEST System Docs, starting with `system_docs/overnight_development/README.md` and its linked deterministic toolbox and two-Mac contracts for Luna-specific behaviour. These instructions do not override this repository's active domain, archive, credential or Git rules.
+- When an archive is required, use local `archive_ensure` once for the exact bounded batch of eligible source paths before editing; a complete `{"status":"done"}` is sufficient. No routine status or verification call afterwards. Request additional paths before editing them. Do not create archives for exempt files. Where the tool is absent, not yet enabled, or cannot support the repository's archive convention/scope, use the existing authorised repository archive procedure. If it reports an integrity, pre-change evidence or conflict failure, resolve that failure before editing; never bypass a failed safety check or replace an existing first copy.
+- Prefer Sol for design and independent review; delegate suitable substantial TEST implementation to the sole Pro Luna executor only after the applicable runtime and bounded standing policy are installed, enabled and operationally accepted, or through the authorised manual path. Otherwise implement locally under the ordinary rules. Keep local and delegated edits uncommitted and unstaged unless separately authorised. A delegated repository is left to Luna until invocation exit and verified Dropbox handover; the operator coordinates single-writer use of each repository. Different repositories can be developed independently on the two Macs, and local deterministic work does not require the Pro.
+- This preference creates no new executor, archive, remote, provider, Git or LIVE authority. Do not launch a model for deterministic work or use the manager MCP to bypass controller-managed or Codex Cloud restrictions.
+
 This file is the active repository-level agent instruction set. `AGENTS_BASE.md` is retained as older reference material and is **not** a mandatory/default read. Where it differs, this file and active `system_docs/` contracts take precedence.
 
 ## Scope and authority
