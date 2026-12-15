@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Build pollutant-aware duplicate station candidates in long CSV format.
-
-Default output is one CSV where each duplicate-group member gets a row and
-shares the same ``dup_id``.
-"""
+"""Review possible duplicate physical stations using current IngestDB Core metadata."""
 
 from __future__ import annotations
 
@@ -11,1201 +7,592 @@ import argparse
 import csv
 import json
 import math
-import os
 import re
 import sys
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from datetime import date, datetime, time, timedelta, timezone
+from itertools import combinations, product
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from time import monotonic
 
-def _default_json_root() -> Path:
-    dropbox_local_root = Path(os.path.expanduser(os.getenv("UK_AQ_DROPBOX_LOCAL_ROOT", "~/Dropbox")))
-    dropbox_root = (os.getenv("UK_AQ_DROPBOX_ROOT") or "LIVE").strip().strip("/")
-    if not dropbox_root:
-        dropbox_root = "LIVE"
-    return (
-        dropbox_local_root
-        / "Apps"
-        / "github-uk-air-quality-networks"
-        / dropbox_root
-        / "uk_aq_stations"
-    )
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-
-DEFAULT_JSON_ROOT = _default_json_root()
-DEFAULT_AURN_DIR = Path("network_info/AURN")
-DEFAULT_OUTPUT_CSV = Path("plans/uk_aq_station_duplicate_candidates_long.csv")
-
-UK_AIR_ID_RE = re.compile(r"\bUKA\d{5}\b")
-NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-COORD_NUMBER_RE = re.compile(r"[-+]?\d+(?:\.\d+)?")
-WKT_POINT_RE = re.compile(
-    r"POINT\s*\(\s*([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)\s*\)",
-    re.IGNORECASE,
-)
-PM_COUNT_RE = re.compile(
-    r"\bpm\s*([0-9]+(?:[.,][0-9]+)?)\s*count\b",
-    re.IGNORECASE,
-)
-POLLUTANT_UNICODE_TRANSLATION = str.maketrans({
-    "₀": "0",
-    "₁": "1",
-    "₂": "2",
-    "₃": "3",
-    "₄": "4",
-    "₅": "5",
-    "₆": "6",
-    "₇": "7",
-    "₈": "8",
-    "₉": "9",
-    "⁰": "0",
-    "¹": "1",
-    "²": "2",
-    "³": "3",
-    "⁴": "4",
-    "⁵": "5",
-    "⁶": "6",
-    "⁷": "7",
-    "⁸": "8",
-    "⁹": "9",
-})
-
-POLLUTANT_PATTERNS: Sequence[Tuple[re.Pattern[str], str]] = (
-    (re.compile(r"\bpm\s*2[.,]?\s*5\b", re.IGNORECASE), "pm25"),
-    (re.compile(r"\bpm\s*10\b", re.IGNORECASE), "pm10"),
-    (re.compile(r"\bpm\s*1\b", re.IGNORECASE), "pm1"),
-    (re.compile(r"\bno2\b|\bnitrogen dioxide\b", re.IGNORECASE), "no2"),
-    (re.compile(r"\bnox\b|\bnitrogen oxides\b", re.IGNORECASE), "nox"),
-    (re.compile(r"\bno\b|\bnitrogen monoxide\b", re.IGNORECASE), "no"),
-    (re.compile(r"\bo3\b|\bozone\b", re.IGNORECASE), "o3"),
-    (re.compile(r"\bso2\b|\bsulphur dioxide\b|\bsulfur dioxide\b", re.IGNORECASE), "so2"),
-    (re.compile(r"\bco\b|\bcarbon monoxide\b", re.IGNORECASE), "co"),
-    (re.compile(r"\bnh3\b|\bammonia\b", re.IGNORECASE), "nh3"),
-    (re.compile(r"\btemperature\b|\btemp\b", re.IGNORECASE), "temperature"),
-    (re.compile(r"\brh\b|\brelative humidity\b|\bhumidity\b", re.IGNORECASE), "rh"),
-    (re.compile(r"\bpressure\b|\bbarometric pressure\b", re.IGNORECASE), "pressure"),
+from scripts.uk_aq_station_match_core import (
+    OFFICIAL_CONNECTORS, REVIEW_VERSION, UK_AIR_ID, ReviewError, digest, distance,
+    read_catalog, read_timeseries, rows, text_key, transaction, unit_key,
 )
 
-CSV_FIELDS: Sequence[str] = (
-    "dup_id",
-    "source",
-    "connector_code",
-    "station_id",
-    "station_ref",
-    "station_name",
-    "timeseries_id",
-    "timeseries_ref",
-    "timeseries_label",
-    "pollutant",
-    "last_value",
-    "last_value_at",
-    "distance_m",
-    "lat_lon",
-    "aurn_uk_air_id",
-    "aurn_networks",
+EARTH_RADIUS_M = 6_371_000
+DEFAULT_DISTANCE_M = 30
+MAX_OBSERVATION_PAIRS = 50
+MAX_SERIES_PAIRS = 4
+MAX_OBSERVATIONS = 1500
+BREATHE_CONNECTORS = {"blondon_nodes", "blondon_communities"}
+REVIEW_STATUSES = (
+    "high confidence", "needs review", "rejected/not a match", "ambiguous", "existing confirmed",
 )
 
 
-@dataclass(frozen=True)
-class JsonTimeseries:
-    node_id: str
-    connector_code: str
-    station_id: str
-    station_ref: str
-    station_name: str
-    timeseries_id: str
-    timeseries_ref: str
-    timeseries_label: str
-    pollutant_key: str
-    lat: Optional[float]
-    lon: Optional[float]
-    detected_uk_air_id: str
-    last_value: str
-    last_value_at: str
+def source_names(station):
+    names = {text_key(station[key]) for key in ("label", "station_name")}
+    if station["connector_code"] == "openaq":
+        owner = station["openaq_owner"]
+        name = station["station_name"] or ""
+        if owner and name.casefold().endswith(f" - {owner.casefold()}"):
+            name = name[:-(len(owner) + 3)]
+        core_name = text_key(name)
+        for prefix in ("breathe london", "gov uk aurn", "aurn",
+                       "automatic urban and rural monitoring network", "laqn"):
+            if core_name.startswith(prefix + " "):
+                names.add(core_name.removeprefix(prefix + " "))
+    return names - {""}
 
 
-@dataclass(frozen=True)
-class AurnSite:
-    base_key: str
-    uk_air_id: str
-    station_name: str
-    lat: Optional[float]
-    lon: Optional[float]
-    networks: str
-
-
-@dataclass(frozen=True)
-class VirtualAurnNode:
-    node_id: str
-    uk_air_id: str
-    pollutant_key: str
-    station_name: str
-    lat: Optional[float]
-    lon: Optional[float]
-    networks: str
-
-
-@dataclass(frozen=True)
-class GroupRow:
-    dup_id: str
-    source: str
-    connector_code: str
-    station_id: str
-    station_ref: str
-    station_name: str
-    timeseries_id: str
-    timeseries_ref: str
-    timeseries_label: str
-    pollutant: str
-    last_value: str
-    last_value_at: str
-    distance_m: str
-    lat_lon: str
-    aurn_uk_air_id: str
-    aurn_networks: str
-
-
-class UnionFind:
-    def __init__(self) -> None:
-        self.parent: Dict[str, str] = {}
-        self.rank: Dict[str, int] = {}
-
-    def add(self, item: str) -> None:
-        if item in self.parent:
-            return
-        self.parent[item] = item
-        self.rank[item] = 0
-
-    def find(self, item: str) -> str:
-        self.add(item)
-        root = item
-        while self.parent[root] != root:
-            root = self.parent[root]
-        while self.parent[item] != item:
-            parent = self.parent[item]
-            self.parent[item] = root
-            item = parent
-        return root
-
-    def union(self, left: str, right: str) -> None:
-        left_root = self.find(left)
-        right_root = self.find(right)
-        if left_root == right_root:
-            return
-        left_rank = self.rank[left_root]
-        right_rank = self.rank[right_root]
-        if left_rank < right_rank:
-            self.parent[left_root] = right_root
-        elif left_rank > right_rank:
-            self.parent[right_root] = left_root
-        else:
-            self.parent[right_root] = left_root
-            self.rank[left_root] += 1
-
-    def items(self) -> Iterable[str]:
-        return self.parent.keys()
-
-
-def _normalize_header(value: str) -> str:
-    normalized = value.strip().lower().replace("-", "_")
-    normalized = NON_ALNUM_RE.sub("_", normalized)
-    return normalized.strip("_")
-
-
-def _float_or_none(value: object) -> Optional[float]:
-    try:
-        if value is None:
-            return None
-        return float(str(value).strip())
-    except (TypeError, ValueError):
+def openaq_provider_context(station):
+    if station["connector_code"] != "openaq":
         return None
+    name = text_key(station["station_name"])
+    owner = text_key(station["openaq_owner"])
+    # OpenAQ ingestion prefixes station_name with the provider when available.
+    if name.startswith("breathe london ") or owner == "breathe london":
+        return "Breathe London"
+    if (name.startswith(("aurn ", "gov uk aurn ", "automatic urban and rural monitoring network "))
+            or owner in {"aurn", "automatic urban and rural monitoring network"}):
+        return "AURN"
+    return None
 
 
-def _text_or_blank(value: object) -> str:
-    if value is None:
-        return ""
-    return str(value)
+def explicit_openaq_uk_air_id(station):
+    if openaq_provider_context(station) != "AURN":
+        return None
+    refs = {ref.upper() for key in ("station_name", "label")
+            for ref in UK_AIR_ID.findall(station[key] or "")}
+    return next(iter(refs)) if len(refs) == 1 else None
 
 
-def _format_lat_lon(lat: Optional[float], lon: Optional[float]) -> str:
-    if lat is None or lon is None:
-        return ""
-    return f"{lat:.6f} {lon:.6f}"
+def authoritative_ref(station):
+    official = station["official_evidence"] or {}
+    return official.get("uk_air_ref") or station["canonical_uk_air_ref"]
 
 
-def _parse_coordinates(value: str) -> Tuple[Optional[float], Optional[float]]:
-    matches = COORD_NUMBER_RE.findall(value)
-    if len(matches) < 2:
-        return None, None
-    lat = _float_or_none(matches[0])
-    lon = _float_or_none(matches[1])
-    return lat, lon
+def source_keys(station):
+    for name in sorted(source_names(station)):
+        yield "label", name
+    # Identical local references across providers are leads only. Avoid joining unrelated
+    # numerical IDs from different providers while still comparing them in one namespace.
+    ref = station["station_ref"].strip().casefold()
+    if ref:
+        yield "local_ref", station["connector_id"], station["service_ref"], ref
+        if len(ref) >= 3 and re.search(r"[a-z]", ref):
+            yield "ref_text", ref
+    if station["station_device_ref"] and station["connector_code"] != "openaq":
+        yield "device", station["connector_id"], station["service_ref"], station["station_device_ref"]
+    for ref in {authoritative_ref(station), explicit_openaq_uk_air_id(station)} - {None}:
+        yield "uk_air_id", ref
+    if station["match_id"] is not None:
+        yield "match_id", station["match_id"]
 
 
-def _parse_wkt_point(value: str) -> Tuple[Optional[float], Optional[float]]:
-    match = WKT_POINT_RE.search(value)
-    if not match:
-        return None, None
-    lon = _float_or_none(match.group(1))
-    lat = _float_or_none(match.group(2))
-    return lat, lon
-
-
-def _extract_lat_lon(record: Dict[str, object]) -> Tuple[Optional[float], Optional[float]]:
-    coordinates = str(record.get("coordinates") or "").strip()
-    if coordinates:
-        lat, lon = _parse_coordinates(coordinates)
-        if lat is not None and lon is not None:
-            return lat, lon
-
-    geometry = str(record.get("geometry") or "").strip()
-    if geometry:
-        lat, lon = _parse_wkt_point(geometry)
-        if lat is not None and lon is not None:
-            return lat, lon
-
-    return None, None
-
-
-def _extract_json_pollutant(timeseries_label: str, station_name: str) -> str:
-    clean_label = timeseries_label.strip()
-    if not clean_label:
-        return ""
-
-    station = station_name.strip()
-    if station:
-        marker = f"{station}-"
-        if clean_label.lower().startswith(marker.lower()):
-            return clean_label[len(marker) :].strip()
-
-    if "-" in clean_label:
-        _, rhs = clean_label.split("-", 1)
-        return rhs.strip()
-
-    return clean_label
-
-
-def _pollutant_key_from_text(value: str) -> str:
-    raw = value.strip().translate(POLLUTANT_UNICODE_TRANSLATION)
-    if not raw:
-        return "unknown"
-
-    pm_count_match = PM_COUNT_RE.search(raw)
-    if pm_count_match:
-        size_raw = pm_count_match.group(1).replace(",", ".")
-        try:
-            size_value = float(size_raw)
-        except ValueError:
-            size_value = None
-        if size_value is not None:
-            # Keep PM count channels distinct from mass channels like pm25/pm10.
-            size_key = f"{size_value:.3f}".rstrip("0").rstrip(".").replace(".", "")
-            if size_key:
-                return f"pm{size_key}_count"
-
-    for pattern, key in POLLUTANT_PATTERNS:
-        if pattern.search(raw):
-            return key
-
-    compact = NON_ALNUM_RE.sub("", raw.lower())
-    if compact in {
-        "pm25",
-        "pm10",
-        "pm1",
-        "no2",
-        "nox",
-        "no",
-        "o3",
-        "so2",
-        "co",
-        "nh3",
-        "temperature",
-        "temp",
-        "rh",
-        "pressure",
-    }:
-        if compact == "temp":
-            return "temperature"
-        return compact
-    if compact in {"relativehumidity", "humidity"}:
-        return "rh"
-    if compact in {"temperaturec", "degc", "celsius"}:
-        return "temperature"
-
-    return "unknown"
-
-
-def _detect_uk_air_id(timeseries_label: str, station_name: str, station_ref: str) -> str:
-    texts = [timeseries_label or "", station_name or "", station_ref or ""]
-    found: List[str] = []
-    for text in texts:
-        found.extend(UK_AIR_ID_RE.findall(text))
-
-    if not found:
-        return ""
-
-    if len(found) > 1 and len(set(found)) > 1:
-        print(
-            f"warning: multiple UK-AIR IDs detected in JSON text: {found}",
-            file=sys.stderr,
-        )
-
-    return found[0]
-
-
-def _discover_latest_json_file(json_root: Path) -> Path:
-    candidates = [
-        path
-        for path in json_root.rglob("uk_aq_stations*.json")
-        if path.is_file() and path.name.startswith("uk_aq_stations")
-    ]
-    if not candidates:
-        raise FileNotFoundError(
-            f"No uk_aq_stations*.json files found under {json_root}"
-        )
-    candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    return candidates[0]
-
-
-def _discover_latest_aurn_csv(aurn_dir: Path) -> Path:
-    candidates = [
-        path for path in aurn_dir.glob("uk-air-search-results-*.csv") if path.is_file()
-    ]
-    if not candidates:
-        raise FileNotFoundError(
-            f"No uk-air-search-results-*.csv files found under {aurn_dir}"
-        )
-    candidates.sort(key=lambda path: path.stat().st_mtime, reverse=True)
-    return candidates[0]
-
-
-def _read_env_value(env_path: Path, key: str) -> str:
-    if not env_path.exists():
-        return ""
-    prefix = f"{key}="
-    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or not line.startswith(prefix):
+def nearby_pairs(stations, threshold):
+    # Grid the unit sphere in metres. Adjacent cells suffice at every latitude,
+    # including the antimeridian, because chord length never exceeds arc length.
+    buckets = defaultdict(list)
+    for station_id, station in sorted(stations.items()):
+        if station["latitude"] is None:
             continue
-        return line[len(prefix):].strip().strip("\"").strip("'")
-    return ""
+        lat, lon = map(math.radians, (station["latitude"], station["longitude"]))
+        xyz = (math.cos(lat) * math.cos(lon), math.cos(lat) * math.sin(lon), math.sin(lat))
+        cell = tuple(math.floor(axis * EARTH_RADIUS_M / threshold) for axis in xyz)
+        for offsets in product((-1, 0, 1), repeat=3):
+            neighbor = tuple(axis + offset for axis, offset in zip(cell, offsets))
+            for other_id in buckets.get(neighbor, ()):
+                if distance(stations[other_id], station) <= threshold:
+                    yield other_id, station_id
+        buckets[cell].append(station_id)
 
 
-def _resolve_supabase_db_url(explicit_db_url: str) -> str:
-    direct = explicit_db_url.strip()
-    if direct:
-        return direct
-    env_value = (os.getenv("SUPABASE_DB_URL") or "").strip()
-    if env_value:
-        return env_value
-    return _read_env_value(Path(".env"), "SUPABASE_DB_URL")
+def classify_pair(left, right, threshold):
+    metres = distance(left, right)
+    same_names = source_names(left) & source_names(right)
+    same_ref = left["station_ref"].strip().casefold() == right["station_ref"].strip().casefold()
+    same_namespace = (left["connector_id"], left["service_ref"]) == (right["connector_id"], right["service_ref"])
+    devices = left["station_device_ref"], right["station_device_ref"]
+    left_ref, right_ref = authoritative_ref(left), authoritative_ref(right)
+    assignments = {s["match_id"] for s in (left, right)} - {None}
+    confirmed = left["match_id"] is not None and left["match_id"] == right["match_id"]
+    evidence = []
+    missing = []
+    conflicts = []
+    authority = None
+    if same_names:
+        evidence.append("normalised names or labels coincide")
+    if same_ref:
+        evidence.append("station references coincide" if same_namespace
+                        else "station reference text coincides across namespaces")
+    if metres is None:
+        missing.append("coordinates unavailable on one or both sides")
+    elif metres <= threshold:
+        evidence.append("within discovery distance")
+    if confirmed:
+        evidence.append("existing Core canonical assignment")
+    if len(assignments) > 1:
+        conflicts.append("different existing canonical assignments")
+    if left_ref and right_ref and left_ref != right_ref:
+        conflicts.append("different authoritative UK-AIR IDs")
+    for station in (left, right):
+        reported = (station["official_evidence"] or {}).get("uk_air_ref")
+        canonical = station["canonical_uk_air_ref"]
+        if reported and canonical and reported != canonical:
+            conflicts.append("source evidence conflicts with canonical UK-AIR ID")
+        if (station["official_evidence"] or {}).get("method") == "ambiguous" and canonical is None:
+            conflicts.append("official UK-AIR evidence is ambiguous")
+    if same_namespace and all(devices) and devices[0] != devices[1] and not confirmed:
+        conflicts.append("distinct instrument references in one source namespace")
+    if (left["is_indoor"] is not None and right["is_indoor"] is not None
+            and left["is_indoor"] != right["is_indoor"] and not confirmed):
+        conflicts.append("indoor and outdoor monitoring are distinct")
+    if left_ref and left_ref == right_ref:
+        authority = f"UK-AIR:{left_ref}"
+        evidence.append("both sides have the same authoritative UK-AIR ID")
+    for mirror, direct in ((left, right), (right, left)):
+        provider = openaq_provider_context(mirror)
+        if provider == "Breathe London" and direct["connector_code"] in BREATHE_CONNECTORS:
+            evidence.append("OpenAQ Core provider/owner label points to Breathe London")
+            if same_names and metres is not None and metres <= 5:
+                evidence.append("Breathe London source and OpenAQ share a label within five metres")
+            direct_ref = text_key(direct["station_ref"])
+            if direct_ref and direct_ref in source_names(mirror) and metres is not None and metres <= 5:
+                authority = f"source:{direct['connector_id']}:{direct['service_ref']}:{direct['station_ref']}"
+                evidence.append("Breathe London provider, exact direct site code and coordinates corroborate")
+        if provider == "AURN" and authoritative_ref(direct):
+            explicit_ref = explicit_openaq_uk_air_id(mirror)
+            if explicit_ref and explicit_ref != authoritative_ref(direct):
+                conflicts.append("OpenAQ UK-AIR ID conflicts with official identity")
+            elif explicit_ref and (metres is None or metres <= threshold):
+                authority = f"UK-AIR:{explicit_ref}"
+                evidence.append("OpenAQ AURN label contains the authoritative UK-AIR ID")
+    if same_namespace and all(devices) and devices[0] == devices[1]:
+        evidence.append("same source instrument reference")
+        # A device may move or be shared by several source rows.
+        if (same_names or same_ref) and (metres is None or metres <= threshold):
+            authority = f"device:{left['connector_id']}:{left['service_ref']}:{devices[0]}"
 
-
-def _load_station_timeseries_rows(
-    supabase_db_url: str,
-    station_ids: Sequence[str],
-) -> Dict[str, List[Tuple[str, str, str, str, str, str]]]:
-    """Map station_id -> list of (timeseries_id, timeseries_ref, pollutant_key, last_value, last_value_at, timeseries_label)."""
-    unique_ids = sorted({int(item) for item in station_ids if str(item).isdigit()})
-    if not unique_ids:
-        return {}
-
-    try:
-        import psycopg2  # type: ignore
-    except Exception as error:  # pragma: no cover - dependency/runtime guard
-        raise RuntimeError(
-            "psycopg2 is required to resolve station_id from DB IDs."
-        ) from error
-
-    sql = (
-        "select t.id::text as timeseries_id, "
-        "t.station_id::text as station_id, "
-        "coalesce(t.timeseries_ref::text, '') as timeseries_ref, "
-        "coalesce(t.label::text, '') as timeseries_label, "
-        "coalesce(t.last_value::text, '') as last_value, "
-        "coalesce(t.last_value_at::text, '') as last_value_at, "
-        "coalesce(p.notation::text, '') as notation, "
-        "coalesce(p.label::text, '') as phenomenon_label "
-        "from uk_aq_core.timeseries t "
-        "left join uk_aq_core.phenomena p on p.id = t.phenomenon_id "
-        "where t.station_id = any(%s)"
+    claimed_refs = {ref for station in (left, right)
+                    if (ref := explicit_openaq_uk_air_id(station))}
+    if len(claimed_refs) > 1:
+        conflicts.append("sources claim different OpenAQ UK-AIR IDs")
+    if claimed_refs and not confirmed:
+        anchored = {station["canonical_uk_air_ref"] for station in (left, right)}
+        if not claimed_refs <= anchored:
+            missing.append("the claimed UK-AIR ID requires an existing canonical anchor")
+    unanchored_air_id = bool(claimed_refs and
+                             not claimed_refs <= {left["canonical_uk_air_ref"], right["canonical_uk_air_ref"]})
+    protected = any(
+        s["match_id"] is None and s["connector_code"] in OFFICIAL_CONNECTORS
+        for s in (left, right)
     )
-
-    output: Dict[str, List[Tuple[str, str, str, str, str, str]]] = {}
-    with psycopg2.connect(supabase_db_url) as conn:  # type: ignore[arg-type]
-        with conn.cursor() as cur:
-            cur.execute(sql, (unique_ids,))
-            for (
-                timeseries_id,
-                station_id,
-                timeseries_ref,
-                timeseries_label,
-                last_value,
-                last_value_at,
-                notation,
-                phenomenon_label,
-            ) in cur.fetchall():
-                pollutant = _pollutant_key_from_text(str(notation or "")) or "unknown"
-                if pollutant == "unknown":
-                    pollutant = _pollutant_key_from_text(str(phenomenon_label or ""))
-                output.setdefault(str(station_id), []).append(
-                    (
-                        _text_or_blank(timeseries_id),
-                        _text_or_blank(timeseries_ref),
-                        pollutant or "unknown",
-                        _text_or_blank(last_value),
-                        _text_or_blank(last_value_at),
-                        _text_or_blank(timeseries_label),
-                    )
-                )
-    for station_id in output:
-        output[station_id].sort(key=lambda item: int(item[0]))
-    return output
-
-
-def _apply_db_ids_to_json_rows(
-    json_rows: Sequence[JsonTimeseries],
-    station_timeseries_rows: Dict[str, List[Tuple[str, str, str, str, str, str]]],
-) -> List[JsonTimeseries]:
-    output: List[JsonTimeseries] = []
-    missing_station_timeseries = 0
-    for row in json_rows:
-        station_candidates = station_timeseries_rows.get(row.station_id, [])
-        if not station_candidates:
-            missing_station_timeseries += 1
-            output.append(
-                JsonTimeseries(
-                    node_id=f"json_station:{row.station_id}:{row.pollutant_key}",
-                    connector_code=row.connector_code,
-                    station_id=row.station_id,
-                    station_ref=row.station_ref,
-                    station_name=row.station_name,
-                    timeseries_id="",
-                    timeseries_ref="",
-                    timeseries_label=row.timeseries_label,
-                    pollutant_key=row.pollutant_key,
-                    lat=row.lat,
-                    lon=row.lon,
-                    detected_uk_air_id=row.detected_uk_air_id,
-                    last_value="",
-                    last_value_at="",
-                )
-            )
-            continue
-
-        for (
-            mapped_timeseries_id,
-            mapped_timeseries_ref,
-            mapped_pollutant_key,
-            mapped_last_value,
-            mapped_last_value_at,
-            mapped_timeseries_label,
-        ) in station_candidates:
-            output.append(
-                JsonTimeseries(
-                    node_id=f"json:{mapped_timeseries_id}",
-                    connector_code=row.connector_code,
-                    station_id=row.station_id,
-                    station_ref=row.station_ref,
-                    station_name=row.station_name,
-                    timeseries_id=mapped_timeseries_id,
-                    timeseries_ref=mapped_timeseries_ref or row.timeseries_ref,
-                    timeseries_label=mapped_timeseries_label or row.timeseries_label,
-                    pollutant_key=mapped_pollutant_key or row.pollutant_key,
-                    lat=row.lat,
-                    lon=row.lon,
-                    detected_uk_air_id=row.detected_uk_air_id,
-                    last_value=mapped_last_value,
-                    last_value_at=mapped_last_value_at,
-                )
-            )
-    if missing_station_timeseries:
-        print(
-            "warning: no timeseries row found for "
-            f"{missing_station_timeseries} station rows; leaving timeseries_id blank.",
-            file=sys.stderr,
-        )
-    return output
-
-
-def _load_json_timeseries(path: Path) -> List[JsonTimeseries]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(payload, dict):
-        rows = payload.get("stations")
-        if not isinstance(rows, list):
-            raise ValueError(f"JSON payload at {path} is dict but missing list key 'stations'")
-    elif isinstance(payload, list):
-        rows = payload
+    mobile = any(text_key(s["station_type"]) == "mobile" for s in (left, right))
+    if not authority and not confirmed:
+        missing.append("independent same-station evidence required")
+    if protected:
+        missing.append("unassigned UK-AIR resolver source requires the official resolver")
+    if mobile:
+        missing.append("mobile source cannot establish a fixed monitoring site")
+    if any(issue.startswith(("distinct instrument", "indoor and outdoor")) for issue in conflicts) and len(conflicts) == 1:
+        status = "rejected/not a match"
+    elif conflicts:
+        status = "ambiguous"
+    elif confirmed:
+        status = "existing confirmed"
+    elif mobile:
+        status = "rejected/not a match"
+    elif authority:
+        status = "high confidence"
     else:
-        raise ValueError(f"Unsupported JSON structure at {path}: {type(payload).__name__}")
-
-    output: List[JsonTimeseries] = []
-    for idx, record_obj in enumerate(rows):
-        if not isinstance(record_obj, dict):
-            continue
-        record = record_obj
-        connector_code = str(record.get("connector_code") or "").strip() or "unknown"
-        station_name = str(record.get("station_name") or "").strip()
-        station_ref = str(record.get("station_ref") or "").strip()
-        timeseries_label = str(record.get("label") or "").strip()
-
-        station_id_raw = record.get("id")
-        station_id = str(station_id_raw).strip() if station_id_raw is not None else ""
-        if not station_id or not station_id.isdigit():
-            continue
-
-        # Some feeds expose only station_ref in this payload, so reuse station_ref when
-        # a distinct timeseries reference is not available.
-        timeseries_ref = str(record.get("timeseries_ref") or "").strip() or station_ref
-
-        lat, lon = _extract_lat_lon(record)
-        pollutant_text = _extract_json_pollutant(timeseries_label, station_name)
-        pollutant_key = _pollutant_key_from_text(pollutant_text)
-        detected_uk_air_id = _detect_uk_air_id(timeseries_label, station_name, station_ref)
-
-        output.append(
-            JsonTimeseries(
-                node_id=f"json_station:{station_id}:{idx}",
-                connector_code=connector_code,
-                station_id=station_id,
-                station_ref=station_ref,
-                station_name=station_name,
-                timeseries_id="",
-                timeseries_ref=timeseries_ref,
-                timeseries_label=timeseries_label,
-                pollutant_key=pollutant_key,
-                lat=lat,
-                lon=lon,
-                detected_uk_air_id=detected_uk_air_id,
-                last_value="",
-                last_value_at="",
-            )
-        )
-
-    return output
-
-
-def _load_aurn_sites(path: Path) -> List[AurnSite]:
-    output: List[AurnSite] = []
-    with path.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if not reader.fieldnames:
-            return output
-        original_headers = list(reader.fieldnames)
-        normalized_headers = [_normalize_header(h) for h in original_headers]
-
-        for idx, row in enumerate(reader):
-            normalized: Dict[str, str] = {}
-            for original, normalized_key in zip(original_headers, normalized_headers):
-                normalized[normalized_key] = str(row.get(original) or "").strip()
-
-            uk_air_id = normalized.get("uk_air_id", "")
-            lat = _float_or_none(normalized.get("latitude", ""))
-            lon = _float_or_none(normalized.get("longitude", ""))
-            station_name = normalized.get("site_name", "")
-            networks = normalized.get("networks", "")
-            if uk_air_id:
-                base_key = f"aurn_base:{uk_air_id}"
-            else:
-                name_key = NON_ALNUM_RE.sub("", station_name.lower()) or "unknown_site"
-                lat_key = f"{lat:.6f}" if lat is not None else "na"
-                lon_key = f"{lon:.6f}" if lon is not None else "na"
-                base_key = f"aurn_base_missing:{name_key}:{lat_key}:{lon_key}:{idx}"
-
-            output.append(
-                AurnSite(
-                    base_key=base_key,
-                    uk_air_id=uk_air_id,
-                    station_name=station_name,
-                    lat=lat,
-                    lon=lon,
-                    networks=networks,
-                )
-            )
-
-    return output
-
-
-def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    radius_m = 6371000.0
-    phi1 = math.radians(lat1)
-    phi2 = math.radians(lat2)
-    dphi = math.radians(lat2 - lat1)
-    dlambda = math.radians(lon2 - lon1)
-    a = (
-        math.sin(dphi / 2.0) ** 2
-        + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
-    )
-    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-    return radius_m * c
-
-
-def _spatial_pairs_within_distance(
-    json_rows: Sequence[JsonTimeseries],
-    aurn_rows: Sequence[AurnSite],
-    distance_m: float,
-    include_aurn_aurn: bool,
-) -> List[Tuple[str, int, str, int, float]]:
-    """Return nearby pairs as tuples:
-
-    (left_kind, left_index, right_kind, right_index, distance_m)
-    """
-
-    points: List[Tuple[str, int, float, float]] = []
-    for idx, row in enumerate(json_rows):
-        if row.lat is None or row.lon is None:
-            continue
-        points.append(("json", idx, row.lat, row.lon))
-    for idx, row in enumerate(aurn_rows):
-        if row.lat is None or row.lon is None:
-            continue
-        points.append(("aurn", idx, row.lat, row.lon))
-
-    if not points:
-        return []
-
-    # Fast default without external dependencies: grid-bucket prefilter + haversine check.
-    cell_deg = max(distance_m / 111320.0, 1e-6)
-    buckets: Dict[Tuple[int, int], List[int]] = {}
-    for idx, (_, _, lat, lon) in enumerate(points):
-        cell = (int(math.floor(lat / cell_deg)), int(math.floor(lon / cell_deg)))
-        buckets.setdefault(cell, []).append(idx)
-
-    result: List[Tuple[str, int, str, int, float]] = []
-    seen: Set[Tuple[int, int]] = set()
-    for idx, (left_kind, left_index, left_lat, left_lon) in enumerate(points):
-        cell = (int(math.floor(left_lat / cell_deg)), int(math.floor(left_lon / cell_deg)))
-        for dlat in (-1, 0, 1):
-            for dlon in (-1, 0, 1):
-                neighbor_cell = (cell[0] + dlat, cell[1] + dlon)
-                for jdx in buckets.get(neighbor_cell, []):
-                    if jdx <= idx:
-                        continue
-                    pair_key = (idx, jdx)
-                    if pair_key in seen:
-                        continue
-                    seen.add(pair_key)
-
-                    right_kind, right_index, right_lat, right_lon = points[jdx]
-
-                    allowed = (
-                        (left_kind == "json" and right_kind == "json")
-                        or (left_kind == "json" and right_kind == "aurn")
-                        or (left_kind == "aurn" and right_kind == "json")
-                        or (
-                            include_aurn_aurn
-                            and left_kind == "aurn"
-                            and right_kind == "aurn"
-                        )
-                    )
-                    if not allowed:
-                        continue
-
-                    dist = _haversine_m(left_lat, left_lon, right_lat, right_lon)
-                    if dist <= distance_m:
-                        result.append((left_kind, left_index, right_kind, right_index, dist))
-
-    return result
-
-
-def _build_groups(
-    json_rows: Sequence[JsonTimeseries],
-    aurn_rows: Sequence[AurnSite],
-    distance_m: float,
-    min_group_size: int,
-    include_aurn_aurn: bool,
-) -> Tuple[List[Tuple[str, List[str], str]], Dict[str, VirtualAurnNode]]:
-    """Return sorted groups and virtual AURN node map.
-
-    Group tuple: (dup_id_placeholder_signature, member_node_ids, group_pollutant)
-    """
-
-    json_by_node = {row.node_id: row for row in json_rows}
-    virtual_aurn_nodes: Dict[str, VirtualAurnNode] = {}
-
-    uf = UnionFind()
-    pairs = _spatial_pairs_within_distance(
-        json_rows=json_rows,
-        aurn_rows=aurn_rows,
-        distance_m=distance_m,
-        include_aurn_aurn=include_aurn_aurn,
-    )
-
-    for left_kind, left_index, right_kind, right_index, _ in pairs:
-        if left_kind == "json" and right_kind == "json":
-            left_json = json_rows[left_index]
-            right_json = json_rows[right_index]
-            if left_json.pollutant_key != right_json.pollutant_key:
-                continue
-            uf.union(left_json.node_id, right_json.node_id)
-            continue
-
-        if left_kind == "json" and right_kind == "aurn":
-            json_row = json_rows[left_index]
-            aurn_row = aurn_rows[right_index]
-            pollutant = json_row.pollutant_key or "unknown"
-            aurn_node_id = f"aurn:{aurn_row.base_key}:{pollutant}"
-            if aurn_node_id not in virtual_aurn_nodes:
-                virtual_aurn_nodes[aurn_node_id] = VirtualAurnNode(
-                    node_id=aurn_node_id,
-                    uk_air_id=aurn_row.uk_air_id,
-                    pollutant_key=pollutant,
-                    station_name=aurn_row.station_name,
-                    lat=aurn_row.lat,
-                    lon=aurn_row.lon,
-                    networks=aurn_row.networks,
-                )
-            uf.union(json_row.node_id, aurn_node_id)
-            continue
-
-        if left_kind == "aurn" and right_kind == "json":
-            aurn_row = aurn_rows[left_index]
-            json_row = json_rows[right_index]
-            pollutant = json_row.pollutant_key or "unknown"
-            aurn_node_id = f"aurn:{aurn_row.base_key}:{pollutant}"
-            if aurn_node_id not in virtual_aurn_nodes:
-                virtual_aurn_nodes[aurn_node_id] = VirtualAurnNode(
-                    node_id=aurn_node_id,
-                    uk_air_id=aurn_row.uk_air_id,
-                    pollutant_key=pollutant,
-                    station_name=aurn_row.station_name,
-                    lat=aurn_row.lat,
-                    lon=aurn_row.lon,
-                    networks=aurn_row.networks,
-                )
-            uf.union(json_row.node_id, aurn_node_id)
-            continue
-
-        if include_aurn_aurn and left_kind == "aurn" and right_kind == "aurn":
-            left_site = aurn_rows[left_index]
-            right_site = aurn_rows[right_index]
-            left_node_id = f"aurn:{left_site.base_key}:unknown"
-            right_node_id = f"aurn:{right_site.base_key}:unknown"
-            if left_node_id not in virtual_aurn_nodes:
-                virtual_aurn_nodes[left_node_id] = VirtualAurnNode(
-                    node_id=left_node_id,
-                    uk_air_id=left_site.uk_air_id,
-                    pollutant_key="unknown",
-                    station_name=left_site.station_name,
-                    lat=left_site.lat,
-                    lon=left_site.lon,
-                    networks=left_site.networks,
-                )
-            if right_node_id not in virtual_aurn_nodes:
-                virtual_aurn_nodes[right_node_id] = VirtualAurnNode(
-                    node_id=right_node_id,
-                    uk_air_id=right_site.uk_air_id,
-                    pollutant_key="unknown",
-                    station_name=right_site.station_name,
-                    lat=right_site.lat,
-                    lon=right_site.lon,
-                    networks=right_site.networks,
-                )
-            uf.union(left_node_id, right_node_id)
-
-    components: Dict[str, List[str]] = {}
-    for node_id in uf.items():
-        root = uf.find(node_id)
-        components.setdefault(root, []).append(node_id)
-
-    filtered_components: List[List[str]] = [
-        sorted(nodes) for nodes in components.values() if len(nodes) >= min_group_size
-    ]
-
-    signatures: List[Tuple[str, List[str], str]] = []
-    for nodes in filtered_components:
-        non_unknown_json_pollutants: Set[str] = set()
-        for node_id in nodes:
-            json_row = json_by_node.get(node_id)
-            if json_row and json_row.pollutant_key != "unknown":
-                non_unknown_json_pollutants.add(json_row.pollutant_key)
-
-        if len(non_unknown_json_pollutants) == 1:
-            group_pollutant = next(iter(non_unknown_json_pollutants))
-        else:
-            group_pollutant = "unknown"
-
-        signature = f"{group_pollutant}|{'|'.join(nodes)}"
-        signatures.append((signature, nodes, group_pollutant))
-
-    signatures.sort(key=lambda item: item[0])
-    return signatures, virtual_aurn_nodes
-
-
-def _member_sort_key_for_anchor(row: GroupRow) -> Tuple[int, str, str, str]:
-    source_rank = 0 if row.source == "aurn" else 1
-    return (source_rank, row.connector_code, row.station_name, row.timeseries_id)
-
-
-def _build_output_rows(
-    groups: Sequence[Tuple[str, List[str], str]],
-    json_rows: Sequence[JsonTimeseries],
-    virtual_aurn_nodes: Dict[str, VirtualAurnNode],
-) -> List[GroupRow]:
-    json_by_node = {row.node_id: row for row in json_rows}
-
-    all_rows: List[GroupRow] = []
-    dup_counter = 0
-    for _, node_ids, group_pollutant in groups:
-
-        provisional_rows: List[GroupRow] = []
-        member_positions: List[Tuple[Optional[float], Optional[float]]] = []
-
-        for node_id in node_ids:
-            json_row = json_by_node.get(node_id)
-            if json_row:
-                provisional_rows.append(
-                    GroupRow(
-                        dup_id="",
-                        source="json",
-                        connector_code=json_row.connector_code,
-                        station_id=json_row.station_id,
-                        station_ref=json_row.station_ref,
-                        station_name=json_row.station_name,
-                        timeseries_id=json_row.timeseries_id,
-                        timeseries_ref=json_row.timeseries_ref,
-                        timeseries_label=json_row.timeseries_label,
-                        pollutant=json_row.pollutant_key or group_pollutant,
-                        last_value=json_row.last_value,
-                        last_value_at=json_row.last_value_at,
-                        distance_m="",
-                        lat_lon=_format_lat_lon(json_row.lat, json_row.lon),
-                        aurn_uk_air_id="",
-                        aurn_networks="",
-                    )
-                )
-                member_positions.append((json_row.lat, json_row.lon))
-                continue
-
-            aurn_node = virtual_aurn_nodes.get(node_id)
-            if not aurn_node:
-                continue
-            provisional_rows.append(
-                GroupRow(
-                    dup_id="",
-                    source="aurn",
-                    connector_code="aurn_register",
-                    station_id="",
-                    station_ref=aurn_node.uk_air_id,
-                    station_name=aurn_node.station_name,
-                    timeseries_id="",
-                    timeseries_ref="",
-                    timeseries_label="",
-                    pollutant=group_pollutant,
-                    last_value="",
-                    last_value_at="",
-                    distance_m="",
-                    lat_lon=_format_lat_lon(aurn_node.lat, aurn_node.lon),
-                    aurn_uk_air_id=aurn_node.uk_air_id,
-                    aurn_networks=aurn_node.networks,
-                )
-            )
-            member_positions.append((aurn_node.lat, aurn_node.lon))
-
-        if not provisional_rows:
-            continue
-        if not any(row.timeseries_id for row in provisional_rows):
-            continue
-        if not any(row.last_value.strip() != "" for row in provisional_rows):
-            continue
-        connector_codes = {row.connector_code for row in provisional_rows if row.connector_code}
-        if len(connector_codes) < 2:
-            continue
-
-        dup_counter += 1
-        dup_id = f"DUP{dup_counter:06d}"
-        provisional_rows = [
-            GroupRow(
-                dup_id=dup_id,
-                source=row.source,
-                connector_code=row.connector_code,
-                station_id=row.station_id,
-                station_ref=row.station_ref,
-                station_name=row.station_name,
-                timeseries_id=row.timeseries_id,
-                timeseries_ref=row.timeseries_ref,
-                timeseries_label=row.timeseries_label,
-                pollutant=row.pollutant,
-                last_value=row.last_value,
-                last_value_at=row.last_value_at,
-                distance_m=row.distance_m,
-                lat_lon=row.lat_lon,
-                aurn_uk_air_id=row.aurn_uk_air_id,
-                aurn_networks=row.aurn_networks,
-            )
-            for row in provisional_rows
-        ]
-
-        anchor_idx = min(
-            range(len(provisional_rows)),
-            key=lambda i: _member_sort_key_for_anchor(provisional_rows[i]),
-        )
-        anchor_lat, anchor_lon = member_positions[anchor_idx]
-
-        for i, row in enumerate(provisional_rows):
-            lat, lon = member_positions[i]
-            if (
-                anchor_lat is None
-                or anchor_lon is None
-                or lat is None
-                or lon is None
-            ):
-                distance_m = ""
-            elif i == anchor_idx:
-                distance_m = "0"
-            else:
-                distance_m = f"{_haversine_m(anchor_lat, anchor_lon, lat, lon):.3f}"
-
-            all_rows.append(
-                GroupRow(
-                    dup_id=row.dup_id,
-                    source=row.source,
-                    connector_code=row.connector_code,
-                    station_id=row.station_id,
-                    station_ref=row.station_ref,
-                    station_name=row.station_name,
-                    timeseries_id=row.timeseries_id,
-                    timeseries_ref=row.timeseries_ref,
-                    timeseries_label=row.timeseries_label,
-                    pollutant=row.pollutant,
-                    last_value=row.last_value,
-                    last_value_at=row.last_value_at,
-                    distance_m=distance_m,
-                    lat_lon=row.lat_lon,
-                    aurn_uk_air_id=row.aurn_uk_air_id,
-                    aurn_networks=row.aurn_networks,
-                )
-            )
-
-    all_rows.sort(
-        key=lambda row: (
-            row.dup_id,
-            0 if row.source == "aurn" else 1,
-            row.connector_code,
-            row.station_name,
-            row.timeseries_id,
-        )
-    )
-    return all_rows
-
-
-def _write_long_csv(path: Path, rows: Sequence[GroupRow]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(CSV_FIELDS))
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(
-                {
-                    "dup_id": row.dup_id,
-                    "source": row.source,
-                    "connector_code": row.connector_code,
-                    "station_id": row.station_id,
-                    "station_ref": row.station_ref,
-                    "station_name": row.station_name,
-                    "timeseries_id": row.timeseries_id,
-                    "timeseries_ref": row.timeseries_ref,
-                    "timeseries_label": row.timeseries_label,
-                    "pollutant": row.pollutant,
-                    "last_value": row.last_value,
-                    "last_value_at": row.last_value_at,
-                    "distance_m": row.distance_m,
-                    "lat_lon": row.lat_lon,
-                    "aurn_uk_air_id": row.aurn_uk_air_id,
-                    "aurn_networks": row.aurn_networks,
-                }
-            )
-
-
-def _summarize_groups(rows: Sequence[GroupRow]) -> Dict[str, int]:
-    grouped: Dict[str, List[GroupRow]] = {}
-    for row in rows:
-        grouped.setdefault(row.dup_id, []).append(row)
-
-    json_only_groups = 0
-    includes_aurn_groups = 0
-    for group_rows in grouped.values():
-        has_aurn = any(row.source == "aurn" for row in group_rows)
-        if has_aurn:
-            includes_aurn_groups += 1
-        else:
-            json_only_groups += 1
-
+        status = "needs review"
     return {
-        "groups": len(grouped),
-        "rows": len(rows),
-        "json_only_groups": json_only_groups,
-        "includes_aurn_groups": includes_aurn_groups,
+        "candidate_id": "pair-" + digest([left["id"], right["id"]])[:24],
+        "station_ids": [left["id"], right["id"]],
+        "distance_m": round(metres, 3) if metres is not None else None,
+        "status": status, "authority": authority, "evidence": evidence, "missing": missing,
+        "conflicts": conflicts, "can_propose": not (protected or mobile or confirmed or conflicts or unanchored_air_id),
+        "group_id": None,
     }
 
 
-def _validate_numeric_internal_ids(rows: Sequence[GroupRow]) -> None:
-    bad_station_rows = [
-        row
-        for row in rows
-        if row.source == "json" and (not row.station_id or not row.station_id.isdigit())
+def candidate_pairs(stations, threshold):
+    index = defaultdict(list)
+    for station_id, station in sorted(stations.items()):
+        for key in set(source_keys(station)):
+            index[key].append(station_id)
+    pairs = set(nearby_pairs(stations, threshold))
+    for matching in index.values():
+        pairs.update(combinations(matching, 2))
+    return {pair: classify_pair(*(stations[station_id] for station_id in pair), threshold)
+            for pair in sorted(pairs)}
+
+
+def proposals_for(stations, matches, pairs):
+    """Propose confirmed evidence clusters or individual pairs for operator corroboration."""
+    strong = defaultdict(set)
+    for pair, candidate in pairs.items():
+        if candidate["status"] == "high confidence" and candidate["can_propose"]:
+            left, right = pair
+            strong[left].add(right)
+            strong[right].add(left)
+
+    groups = []
+
+    def add_group(ids, supporting):
+        members = [stations[station_id] for station_id in sorted(ids)]
+        prior_ids = {s["match_id"] for s in members} - {None}
+        target = matches[next(iter(prior_ids))] if prior_ids else None
+        preferred = min(members, key=lambda s: (s["connector_code"] == "openaq", s["id"]))
+        group_id = "site-" + digest(sorted(ids))[:24]
+        groups.append({
+            "group_id": group_id,
+            "status": "high confidence" if all(c["status"] == "high confidence" for c in supporting)
+            else "needs review",
+            "members": members,
+            "target": target,
+            "canonical_name": target["match_name"] if target else (preferred["station_name"] or preferred["label"]),
+            "coordinates": [preferred["latitude"], preferred["longitude"]],
+            "candidate_ids": sorted(c["candidate_id"] for c in supporting),
+        })
+        for candidate in supporting:
+            candidate["group_id"] = group_id
+
+    seen = set()
+    for station_id in sorted(strong):
+        if station_id in seen:
+            continue
+        component = {station_id}
+        pending = [station_id]
+        while pending:
+            new = strong[pending.pop()] - component
+            component.update(new)
+            pending.extend(new)
+        # Strong edges to different eligible members can point to one existing site.
+        # Include all directly linked anchors before assessing the proposed membership.
+        anchors = {stations[i]["match_id"] for i in component} - {None}
+        if len(anchors) == 1:
+            anchor = next(iter(anchors))
+            for other_id in set(strong) - component - seen:
+                if stations[other_id]["match_id"] == anchor:
+                    pending.append(other_id)
+            while pending:
+                other_id = pending.pop()
+                if other_id not in component:
+                    component.add(other_id)
+                    pending.extend(strong[other_id] - component)
+            anchors = {stations[i]["match_id"] for i in component} - {None}
+        seen.update(component)
+        supporting = [pairs[(a, b)] for a, b in combinations(sorted(component), 2)
+                      if b in strong[a]]
+        if len(anchors) == 1:
+            target = next(iter(anchors))
+            verified = all(stations[i]["match_id"] == target
+                           or any(stations[j]["match_id"] == target for j in strong[i])
+                           for i in component)
+        else:
+            authorities = {c["authority"] for c in supporting}
+            verified = (not anchors and len(authorities) == 1
+                        and all((component - {i}) <= strong[i] for i in component))
+        contradictions = [pairs[(a, b)] for a, b in combinations(sorted(component), 2)
+                          if (a, b) in pairs and pairs[(a, b)]["conflicts"]]
+        if verified and not contradictions:
+            add_group(component, supporting)
+        else:
+            for candidate in supporting:
+                candidate["status"] = "ambiguous"
+                candidate["can_propose"] = False
+                candidate["conflicts"].append("competing canonical targets or unverified group membership")
+
+    weak = {}
+    best_rank = defaultdict(int)
+    weak_neighbors = defaultdict(set)
+    for pair, candidate in pairs.items():
+        if candidate["status"] != "needs review" or not candidate["can_propose"]:
+            continue
+        left, right = (stations[i] for i in pair)
+        if any(i in seen and stations[i]["match_id"] is None for i in pair):
+            candidate["status"] = "ambiguous"
+            candidate["conflicts"].append("unassigned station is in a competing evidence group")
+            continue
+        corroborating_label = "Breathe London source and OpenAQ share a label within five metres"
+        same_label = bool(source_names(left) & source_names(right))
+        same_source_ref = "station references coincide" in candidate["evidence"]
+        rank = 3 if corroborating_label in candidate["evidence"] else 2 if same_label or same_source_ref else 1
+        weak[pair] = (candidate, rank)
+        for here, other in (pair, pair[::-1]):
+            target = stations[other]["match_id"]
+            if rank > best_rank[here]:
+                best_rank[here] = rank
+                weak_neighbors[here].clear()
+            if rank == best_rank[here]:
+                weak_neighbors[here].add(("canonical", target) if target else ("station", other))
+
+    for pair, (candidate, rank) in weak.items():
+        changing = [i for i in pair if stations[i]["match_id"] is None]
+        if any(best_rank[i] > rank for i in changing):
+            candidate["missing"].append("stronger evidence points to another candidate")
+            continue
+        if any(len(weak_neighbors[i]) > 1 for i in changing):
+            candidate["status"] = "ambiguous"
+            candidate["conflicts"].append("more than one plausible review target")
+            continue
+        add_group(pair, [candidate])
+    return sorted(groups, key=lambda group: group["group_id"])
+
+
+def observation_evidence(cursor, candidates, coverage, day):
+    """Read bounded retained IngestDB observations at their original resolution."""
+    import psycopg2
+
+    start = datetime.combine(day, time.min, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    cache = {}
+    interface_available = True
+    deadline = monotonic() + 60
+    cursor.execute("SET LOCAL statement_timeout = '5s'")
+
+    def read(serie):
+        nonlocal interface_available
+        serie_id = serie["id"]
+        if serie_id not in cache:
+            if not interface_available or monotonic() >= deadline:
+                return None
+            cursor.execute("SAVEPOINT review_observations")
+            try:
+                cache[serie_id] = rows(cursor, """
+                    SELECT observed_at, value FROM uk_aq_core.observations
+                    WHERE timeseries_id = %s AND connector_id = %s
+                      AND observed_at >= %s AND observed_at < %s
+                    ORDER BY observed_at LIMIT %s
+                """, (serie_id, serie["connector_id"], start, end, MAX_OBSERVATIONS + 1))
+            except psycopg2.Error as error:
+                cursor.execute("ROLLBACK TO SAVEPOINT review_observations")
+                cache[serie_id] = None
+                if error.pgcode in {"42P01", "42703", "42501"}:
+                    interface_available = False
+            finally:
+                cursor.execute("RELEASE SAVEPOINT review_observations")
+        return cache[serie_id]
+
+    def measurements(found):
+        if found is None or len(found) > MAX_OBSERVATIONS:
+            return {}, None
+        points = {}
+        for row in found:
+            at, value = row["observed_at"], row["value"]
+            if value is None or not math.isfinite(value):
+                continue
+            if at in points and points[at] != value:
+                return {}, None
+            points[at] = value
+        times = sorted(points)
+        steps = {right - left for left, right in zip(times, times[1:])}
+        return points, next(iter(steps)) if len(times) >= 4 and len(steps) == 1 else None
+
+    for candidate in candidates:
+        left, right = candidate["station_ids"]
+        comparable = [
+            (a, b) for a, b in product(coverage[left], coverage[right])
+            if a["property_code"] and a["property_code"] == b["property_code"]
+            and a["domain"] == b["domain"] and unit_key(a["uom"])
+            and unit_key(a["uom"]) == unit_key(b["uom"])
+        ]
+        result = []
+        for a, b in comparable[:MAX_SERIES_PAIRS]:
+            pa, step_a = measurements(read(a))
+            pb, step_b = measurements(read(b))
+            evidence = {
+                "timeseries_ids": [a["id"], b["id"]], "property_code": a["property_code"],
+                "unit": a["uom"], "source_point_counts": [len(pa), len(pb)],
+                "status": "unavailable",
+            }
+            if step_a and step_a == step_b:
+                paired = sorted(pa.keys() & pb.keys())
+                differing = [at for at in paired if pa[at] != pb[at]]
+                sample = (differing + [at for at in paired if pa[at] == pb[at]])[:5]
+                evidence.update(
+                    interval_seconds=step_a.total_seconds(), overlap=len(paired),
+                    agreeing=len(paired) - len(differing), disagreeing=len(differing),
+                    samples=[{"observed_at": at.isoformat(), "left": float(pa[at]), "right": float(pb[at])}
+                             for at in sample],
+                    status=("disagreement" if differing else "agreement") if paired else "no overlap",
+                )
+            else:
+                evidence["reason"] = "missing, truncated or irregular series, or incompatible cadence"
+            result.append(evidence)
+        candidate["observations"] = {
+            "interface": "uk_aq_core.observations (retained IngestDB readings)",
+            "utc_day": day.isoformat(), "series_comparisons": result,
+            "unexamined_series_pairs": max(0, len(comparable) - MAX_SERIES_PAIRS),
+            "status": "compared" if any(item["status"] != "unavailable" for item in result) else "unavailable",
+        }
+        if not comparable:
+            candidate["observations"]["reason"] = "no timeseries with a shared canonical property and compatible unit"
+
+
+def summary_for(networks, stations, pairs, groups, coverage):
+    counts = Counter(candidate["status"] for candidate in pairs.values())
+    by_network = {n["network_code"]: {
+        "stations": 0, "missing_coordinates": 0, "missing_pollutant_metadata": 0,
+        "confirmed_sites": 0, "proposed_groups": 0,
+        "candidate_statuses": dict.fromkeys(REVIEW_STATUSES, 0),
+    } for n in networks}
+    confirmed = defaultdict(set)
+    for station in stations.values():
+        code = station["network_code"]
+        totals = by_network[code]
+        totals["stations"] += 1
+        totals["missing_coordinates"] += station["latitude"] is None
+        totals["missing_pollutant_metadata"] += not any(s["pollutant"] for s in coverage[station["id"]])
+        if station["match_id"] is not None:
+            confirmed[station["match_id"]].add(code)
+    for codes in confirmed.values():
+        for code in codes:
+            by_network[code]["confirmed_sites"] += 1
+    for pair, candidate in pairs.items():
+        for code in {stations[i]["network_code"] for i in pair}:
+            by_network[code]["candidate_statuses"][candidate["status"]] += 1
+    for group in groups:
+        for code in {station["network_code"] for station in group["members"]}:
+            by_network[code]["proposed_groups"] += 1
+    return {
+        "map_enabled_networks": len(networks), "current_stations": len(stations),
+        "source_row_pairs": len(pairs), "pair_statuses": {s: counts[s] for s in REVIEW_STATUSES},
+        "proposal_groups": len(groups),
+        "unique_proposed_sites": len({("existing", g["target"]["id"]) if g["target"]
+                                      else ("new", g["group_id"]) for g in groups}),
+        "existing_confirmed_sites": len(confirmed),
+        "by_network": by_network,
+    }
+
+
+def report(directory, stations, matches, coverage, pairs, groups, summary, threshold):
+    directory.mkdir()
+    candidates = {candidate["candidate_id"]: candidate for candidate in pairs.values()}
+    for group in groups:
+        group["evidence"] = [candidates[key] for key in group["candidate_ids"]]
+        group["pollutant_coverage"] = {
+            str(s["id"]): coverage[s["id"]] for s in group["members"]
+        }
+        group["group_digest"] = digest(group)
+    proposal = {"version": REVIEW_VERSION, "discovery_distance_m": threshold, "groups": groups}
+    proposal["proposal_digest"] = digest(proposal)
+    with (directory / "proposal.json").open("x", encoding="utf-8") as handle:
+        json.dump(proposal, handle, ensure_ascii=False, indent=2, allow_nan=False)
+        handle.write("\n")
+
+    group_by_id = {group["group_id"]: group for group in groups}
+    fields = ("id", "connector_id", "connector_code", "network_id", "network_code", "service_ref",
+              "station_ref", "station_name", "label", "network_name", "public_display_enabled",
+              "match_id", "latitude", "longitude",
+              "coordinate_source", "station_device_ref", "openaq_owner", "canonical_uk_air_ref",
+              "official_evidence")
+    headers = [
+        "row_type", "candidate_id", "group_id", "group_digest", "status",
+        "canonical_match_id", "canonical_uk_air_ref", "canonical_name", "distance_m",
+        "evidence", "missing", "conflicts", "common_pollutants", "observations", "summary",
+        *[f"{side}_{field}" for side in ("a", "b") for field in (*fields, "pollutants")],
     ]
-    aurn_station_rows_with_id = [
-        row for row in rows if row.source == "aurn" and row.station_id
-    ]
-    bad_timeseries_rows = [
-        row
-        for row in rows
-        if row.source == "json"
-        and row.timeseries_id
-        and not row.timeseries_id.isdigit()
-    ]
-    aurn_timeseries_rows_with_id = [
-        row for row in rows if row.source == "aurn" and row.timeseries_id
-    ]
-    if (
-        not bad_station_rows
-        and not bad_timeseries_rows
-        and not aurn_station_rows_with_id
-        and not aurn_timeseries_rows_with_id
-    ):
-        return
 
-    parts: List[str] = []
-    if bad_station_rows:
-        sample = ", ".join(f"{row.dup_id}:{row.source}:{row.station_id}" for row in bad_station_rows[:5])
-        parts.append(
-            f"station_id non-numeric rows={len(bad_station_rows)} sample=[{sample}]"
-        )
-    if bad_timeseries_rows:
-        sample = ", ".join(
-            f"{row.dup_id}:{row.source}:{row.timeseries_id}" for row in bad_timeseries_rows[:5]
-        )
-        parts.append(
-            f"timeseries_id non-numeric rows={len(bad_timeseries_rows)} sample=[{sample}]"
-        )
-    if aurn_station_rows_with_id:
-        sample = ", ".join(f"{row.dup_id}:{row.station_id}" for row in aurn_station_rows_with_id[:5])
-        parts.append(
-            f"aurn rows must not carry station_id rows={len(aurn_station_rows_with_id)} sample=[{sample}]"
-        )
-    if aurn_timeseries_rows_with_id:
-        sample = ", ".join(f"{row.dup_id}:{row.timeseries_id}" for row in aurn_timeseries_rows_with_id[:5])
-        parts.append(
-            f"aurn rows must not carry timeseries_id rows={len(aurn_timeseries_rows_with_id)} sample=[{sample}]"
-        )
-    raise RuntimeError("; ".join(parts))
+    def station_columns(station, side):
+        data = {key: station[key] for key in fields}
+        data["pollutants"] = sorted({s["pollutant"] for s in coverage[station["id"]] if s["pollutant"]})
+        return {f"{side}_{key}": value for key, value in data.items()}
 
+    def csv_value(value):
+        if isinstance(value, (list, dict)):
+            return json.dumps(value, ensure_ascii=False)
+        if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+            return "'" + value
+        return value
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Create pollutant-aware duplicate candidates in long CSV format."
-    )
-    parser.add_argument(
-        "--json-root",
-        default=str(DEFAULT_JSON_ROOT),
-        help=f"Root directory for uk_aq_stations JSON snapshots (default: {DEFAULT_JSON_ROOT})",
-    )
-    parser.add_argument(
-        "--json-file",
-        default="",
-        help="Optional explicit JSON file path. If omitted, latest file is auto-discovered.",
-    )
-    parser.add_argument(
-        "--aurn-dir",
-        default=str(DEFAULT_AURN_DIR),
-        help=f"Directory containing uk-air-search-results-*.csv (default: {DEFAULT_AURN_DIR})",
-    )
-    parser.add_argument(
-        "--aurn-csv",
-        default="",
-        help="Optional explicit AURN CSV path. If omitted, latest file is auto-discovered.",
-    )
-    parser.add_argument(
-        "--supabase-db-url",
-        default="",
-        help=(
-            "Optional DB URL for resolving internal IDs from uk_aq_core.timeseries. "
-            "If omitted, uses SUPABASE_DB_URL from env or .env."
-        ),
-    )
-    parser.add_argument(
-        "--distance-m",
-        type=float,
-        default=30.0,
-        help="Duplicate distance threshold in meters (default: 30).",
-    )
-    parser.add_argument(
-        "--min-group-size",
-        type=int,
-        default=2,
-        help="Minimum rows per group to output (default: 2).",
-    )
-    parser.add_argument(
-        "--include-aurn-aurn",
-        action="store_true",
-        help="Include AURN↔AURN proximity edges (default: off).",
-    )
-    parser.add_argument(
-        "--output-csv",
-        default=str(DEFAULT_OUTPUT_CSV),
-        help=f"Long-format output CSV (default: {DEFAULT_OUTPUT_CSV})",
-    )
-    return parser.parse_args()
+    with (directory / "review.csv").open("x", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=headers)
+        writer.writeheader()
+
+        def write(record):
+            writer.writerow({key: csv_value(value) for key, value in record.items()})
+
+        for pair, candidate in pairs.items():
+            a, b = (stations[i] for i in pair)
+            group = group_by_id.get(candidate["group_id"], {})
+            confirmed = matches.get(a["match_id"], {}) if a["match_id"] == b["match_id"] else {}
+            target = group.get("target") or confirmed
+            a_columns, b_columns = station_columns(a, "a"), station_columns(b, "b")
+            write({
+                "row_type": "pair", "candidate_id": candidate["candidate_id"], "status": candidate["status"],
+                "group_id": candidate["group_id"], "group_digest": group.get("group_digest"),
+                "canonical_match_id": target.get("id"), "canonical_uk_air_ref": target.get("uk_air_ref"),
+                "canonical_name": group.get("canonical_name", confirmed.get("match_name")),
+                "distance_m": candidate["distance_m"], "evidence": candidate["evidence"],
+                "missing": candidate["missing"], "conflicts": candidate["conflicts"],
+                "common_pollutants": sorted(set(a_columns["a_pollutants"]) & set(b_columns["b_pollutants"])),
+                "observations": candidate["observations"], **a_columns, **b_columns,
+            })
+        for station in stations.values():
+            missing = []
+            if station["latitude"] is None:
+                missing.append("coordinates")
+            if not any(s["pollutant"] for s in coverage[station["id"]]):
+                missing.append("pollutant metadata")
+            if not station["station_device_ref"] and not station["official_evidence"]:
+                missing.append("independent source identity evidence")
+            if missing:
+                write({"row_type": "missing station evidence", "missing": missing, **station_columns(station, "a")})
+        write({"row_type": "overall summary", "summary": {k: v for k, v in summary.items() if k != "by_network"}})
+        for network, counts in summary["by_network"].items():
+            write({"row_type": "network summary", "a_network_code": network, "summary": counts})
+    return proposal["proposal_digest"]
 
 
-def main() -> int:
-    args = parse_args()
-
-    json_file = Path(args.json_file) if args.json_file else _discover_latest_json_file(Path(args.json_root))
-    aurn_csv = Path(args.aurn_csv) if args.aurn_csv else _discover_latest_aurn_csv(Path(args.aurn_dir))
-    output_csv = Path(args.output_csv)
-
-    if not json_file.exists():
-        raise FileNotFoundError(f"JSON file not found: {json_file}")
-    if not aurn_csv.exists():
-        raise FileNotFoundError(f"AURN CSV not found: {aurn_csv}")
-
-    supabase_db_url = _resolve_supabase_db_url(args.supabase_db_url)
-    if not supabase_db_url:
-        raise RuntimeError(
-            "SUPABASE_DB_URL is required to resolve numeric station_id/timeseries_id."
-        )
-
-    json_rows = _load_json_timeseries(json_file)
-    station_timeseries_rows = _load_station_timeseries_rows(
-        supabase_db_url=supabase_db_url,
-        station_ids=[row.station_id for row in json_rows],
-    )
-    json_rows = _apply_db_ids_to_json_rows(
-        json_rows=json_rows,
-        station_timeseries_rows=station_timeseries_rows,
-    )
-    aurn_rows = _load_aurn_sites(aurn_csv)
-
-    groups, virtual_aurn_nodes = _build_groups(
-        json_rows=json_rows,
-        aurn_rows=aurn_rows,
-        distance_m=float(args.distance_m),
-        min_group_size=max(2, int(args.min_group_size)),
-        include_aurn_aurn=bool(args.include_aurn_aurn),
-    )
-    output_rows = _build_output_rows(
-        groups=groups,
-        json_rows=json_rows,
-        virtual_aurn_nodes=virtual_aurn_nodes,
-    )
-    _validate_numeric_internal_ids(output_rows)
-
-    _write_long_csv(output_csv, output_rows)
-
-    summary = _summarize_groups(output_rows)
-
-    print(f"JSON input: {json_file}")
-    print(f"AURN input: {aurn_csv}")
-    print(f"Wrote long CSV: {output_csv} ({summary['rows']} rows)")
-    print(
-        "Group summary: "
-        f"groups={summary['groups']}, "
-        f"json_only_groups={summary['json_only_groups']}, "
-        f"includes_aurn_groups={summary['includes_aurn_groups']}"
-    )
-
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", required=True, type=Path, help="New directory for review.csv and proposal.json")
+    parser.add_argument("--distance-m", type=float, default=DEFAULT_DISTANCE_M)
+    parser.add_argument("--observation-day", type=date.fromisoformat, help="Optional UTC day of retained readings")
+    parser.add_argument("--observation-candidate", action="append", default=[],
+                        help="Pair ID to examine on that day (repeatable, at most 50)")
+    args = parser.parse_args()
+    if not math.isfinite(args.distance_m) or not 1 <= args.distance_m <= 1000:
+        parser.error("--distance-m must be between 1 and 1000 metres")
+    if args.observation_candidate and not args.observation_day:
+        parser.error("--observation-candidate requires --observation-day")
+    if len(set(args.observation_candidate)) > MAX_OBSERVATION_PAIRS:
+        parser.error("At most 50 observation candidates per run")
+    if args.output_dir.exists():
+        parser.error("--output-dir must be a new directory")
+    try:
+        with transaction(readonly=True) as cursor:
+            networks, stations, matches = read_catalog(cursor)
+            coverage = read_timeseries(cursor)
+            pairs = candidate_pairs(stations, args.distance_m)
+            groups = proposals_for(stations, matches, pairs)
+            by_id = {c["candidate_id"]: c for c in pairs.values()}
+            for candidate in pairs.values():
+                candidate["observations"] = {"status": "not requested" if not args.observation_day else "not sampled"}
+            if args.observation_day:
+                unknown = set(args.observation_candidate) - by_id.keys()
+                if unknown:
+                    raise ReviewError("An observation candidate no longer appears in current Core discovery.")
+                selected = [by_id[key] for key in sorted(set(args.observation_candidate))]
+                if not selected:
+                    selected = [c for c in pairs.values() if c["status"] == "needs review"
+                                and c["group_id"] is not None][:MAX_OBSERVATION_PAIRS]
+                observation_evidence(cursor, selected, coverage, args.observation_day)
+        summary = summary_for(networks, stations, pairs, groups, coverage)
+        proposal_digest = report(args.output_dir, stations, matches, coverage, pairs, groups,
+                                 summary, args.distance_m)
+        print(json.dumps({"proposal_digest": proposal_digest, "output_dir": str(args.output_dir),
+                          "summary": summary}, indent=2))
+    except (ReviewError, OSError) as error:
+        print(f"Station match review failed: {error}", file=sys.stderr)
+        return 1
     return 0
 
 
