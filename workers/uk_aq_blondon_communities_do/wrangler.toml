@@ -1,0 +1,18 @@
+name = "uk-aq-blondon-communities-ingest"
+main = "node_modules/.cache/communities-worker.mjs"
+compatibility_date = "2026-11-09"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = false
+preview_urls = false
+no_bundle = true
+
+[build]
+command = "npm run build"
+
+[[durable_objects.bindings]]
+name = "COMMUNITIES"
+class_name = "CommunitiesIngest"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["CommunitiesIngest"]

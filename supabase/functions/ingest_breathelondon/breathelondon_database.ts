@@ -44,6 +44,28 @@ const DATABASE_URL_ENV = "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL";
 const QUERY_TIMEOUT_MS = 30_000;
 const STATEMENT_TIMEOUT_MS = 29_000;
 
+import { AsyncLocalStorage } from "node:async_hooks";
+
+type DatabaseScope = {
+  client: ReturnType<typeof postgres> | null;
+  connect: () => void;
+  deadline: number;
+};
+
+const databaseScope = new AsyncLocalStorage<DatabaseScope>();
+
+export async function withCommunitiesDatabase<T>(
+  connect: () => void, deadline: number, work: () => Promise<T>,
+): Promise<T> {
+  return await databaseScope.run({ client: null, connect, deadline }, async () => {
+    try {
+      return await work();
+    } finally {
+      await closeCommunitiesDatabaseClient();
+    }
+  });
+}
+
 let communitiesDatabaseClient: ReturnType<typeof postgres> | null = null;
 let communitiesDatabaseClosePromise: Promise<void> | null = null;
 let communitiesDatabaseOperationQueue: Promise<void> = Promise.resolve();
@@ -74,27 +96,37 @@ function requiredDatabaseUrl(): string {
 }
 
 function getCommunitiesDatabaseClient(): ReturnType<typeof postgres> {
-  if (communitiesDatabaseClient) {
-    return communitiesDatabaseClient;
-  }
-
-  communitiesDatabaseClient = postgres(requiredDatabaseUrl(), {
+  const scope = databaseScope.getStore();
+  if (scope && Date.now() >= scope.deadline) throw new Error("communities_segment_database_deadline");
+  const existing = scope ? scope.client : communitiesDatabaseClient;
+  if (existing) return existing;
+  scope?.connect();
+  const client = postgres(requiredDatabaseUrl(), {
     max: 1,
     prepare: false,
-    ssl: "require",
+    ssl: scope ? "verify-full" : "require",
     connect_timeout: 10,
-    idle_timeout: 5,
-    max_lifetime: 300,
+    idle_timeout: scope ? 0 : 5,
+    max_lifetime: scope ? 0 : 300,
     fetch_types: false,
     onnotice: () => undefined,
     connection: {
       application_name: "uk_aq_blondon_communities_ingest",
     },
   });
-  return communitiesDatabaseClient;
+  if (scope) scope.client = client;
+  else communitiesDatabaseClient = client;
+  return client;
 }
 
 async function closeCommunitiesDatabaseClient(): Promise<void> {
+  const scope = databaseScope.getStore();
+  if (scope) {
+    const client = scope.client;
+    scope.client = null;
+    await client?.end({ timeout: 1 }).catch(() => undefined);
+    return;
+  }
   if (communitiesDatabaseClosePromise) {
     await communitiesDatabaseClosePromise;
     return;

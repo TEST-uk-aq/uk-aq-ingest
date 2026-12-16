@@ -101,6 +101,21 @@ jobs:
               raise SystemExit("Missing D1 database name uk_aq_cron_scheduler_ingest_db")
           PY
 
+      - name: Bind configured Communities Worker
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          worker = os.environ.get("BLONDON_COMMUNITIES_WORKER_NAME", "")
+          if worker:
+              if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", worker):
+                  raise SystemExit("Invalid BLONDON_COMMUNITIES_WORKER_NAME")
+              with Path("cloudflare/scheduler/wrangler.toml").open("a", encoding="utf-8") as config:
+                  config.write(f'\n[[services]]\nbinding = "COMMUNITIES_INGEST"\nservice = "{worker}"\n')
+          PY
+
       - name: Verify scheduler D1 schema prerequisites
         working-directory: cloudflare/scheduler
         run: |

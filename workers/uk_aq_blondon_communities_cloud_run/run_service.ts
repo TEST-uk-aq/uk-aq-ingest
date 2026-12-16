@@ -6,6 +6,8 @@ import {
   serviceEgressBypassHeaders,
 } from "../../supabase/functions/_shared/service_egress_metrics.ts";
 
+import { legacyCommunitiesOwner } from "../../supabase/functions/ingest_breathelondon/ownership.ts";
+
 configureServiceEgressMetrics("ingest.blondon_communities");
 
 const PORT = Number(Deno.env.get("PORT") || "8080");
@@ -440,6 +442,7 @@ serve(async (req: Request) => {
       JSON.stringify({
         ok: true,
         service: "uk_aq_blondon_communities_cloud_run",
+        ...(hasValidRunAuth(req) ? { in_flight: inFlight } : {}),
       }),
       {
         status: 200,
@@ -486,10 +489,14 @@ serve(async (req: Request) => {
   const currentTaskName =
     (req.headers.get("x-cloudtasks-taskname") || "").trim() || null;
 
-  await cleanupStaleIngestProcesses("pre_run");
-
+  if (inFlight) return Response.json({ ok: false, error: "run_in_flight" }, { status: 409 });
   inFlight = true;
   try {
+    if (!await legacyCommunitiesOwner(Deno.env.get("BLONDON_COMMUNITIES_OWNER_CONTROL_URL"),
+      UK_AQ_EDGE_UPSTREAM_SECRET)) {
+      return Response.json({ ok: false, error: "communities_owner_fenced" }, { status: 503 });
+    }
+    await cleanupStaleIngestProcesses("pre_run");
     const result = await runJob(
       triggerMode,
       currentTaskName,

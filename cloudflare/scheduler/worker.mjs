@@ -23,6 +23,7 @@ const ALLOWED_TRIGGER_SOURCES = new Set([
   TRIGGER_SOURCE_CLOUDFLARE_CRON,
   TRIGGER_SOURCE_EXTERNAL_WATCHDOG,
 ]);
+const BLONDON_COMMUNITIES_JOB_KEY = "uk_aq_blondon_communities";
 export const BLONDON_NODES_JOB_KEY = "uk_aq_blondon_nodes";
 export const BLONDON_NODES_RESPONSE_WAIT_MS = 90_000;
 export const BLONDON_NODES_RECONCILE_AFTER_MS = [
@@ -740,6 +741,20 @@ async function dispatchTarget(job, env, schedulerDueAt) {
     return dispatchGitHubWorkflow(job, env, schedulerDueAt);
   }
   if (job.target_type === "cloud_run") {
+    if (job.job_key === BLONDON_COMMUNITIES_JOB_KEY && env.COMMUNITIES_INGEST) {
+      const response = await env.COMMUNITIES_INGEST.fetch("https://communities.internal/scheduled", {
+        method: "POST",
+        body: JSON.stringify({ slot: Date.parse(schedulerDueAt) }),
+      });
+      const outcome = await response.json();
+      if (response.ok && outcome.result === "cloud_run") return dispatchCloudRun(job, env);
+      return {
+        ok: response.ok,
+        response_status: response.status,
+        response_preview: truncatePreview(JSON.stringify(outcome)),
+        ...(!response.ok ? { reason: "Communities private dispatch failed" } : {}),
+      };
+    }
     return dispatchCloudRun(job, env);
   }
   throw new Error(`Unsupported target_type ${JSON.stringify(job.target_type)}`);
@@ -1381,6 +1396,27 @@ export default {
 
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/communities/")) {
+      const path = url.pathname.slice("/communities".length);
+      if (path === "/owner" && request.method === "GET") {
+        const provided = request.headers.get("x-uk-aq-upstream-auth");
+        const expected = trimText(await readSecret(env.UK_AQ_EDGE_UPSTREAM_SECRET));
+        if (!provided || !expected || provided !== expected) return jsonResponse({ error: "unauthorized" }, 401);
+        if (!env.COMMUNITIES_INGEST) return jsonResponse({ error: "communities_gate_unavailable" }, 503);
+        const response = await env.COMMUNITIES_INGEST.fetch("https://communities.internal/status");
+        if (!response.ok) return jsonResponse({ error: "communities_gate_unavailable" }, 503);
+        const { owner } = await response.json();
+        return Response.json({ owner }, { headers: { "Cache-Control": "no-store" } });
+      }
+      const method = { "/status": "GET", "/manual": "POST", "/control": "POST" }[path];
+      if (!method || request.method !== method) return new Response(null, { status: 404 });
+      if (!await hasValidSchedulerTriggerSecret(request, env)) return jsonResponse({ error: "unauthorized" }, 401);
+      if (!env.COMMUNITIES_INGEST) return jsonResponse({ error: "communities_gate_unavailable" }, 503);
+      return await env.COMMUNITIES_INGEST.fetch("https://communities.internal" + path, {
+        method,
+        ...(path === "/control" ? { body: request.body } : {}),
+      });
+    }
     if (url.pathname === "/run-if-due") {
       if (request.method !== "POST") {
         return new Response("Method not allowed", { status: 405 });

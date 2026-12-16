@@ -18,6 +18,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+import requests
 
 from dotenv import load_dotenv
 
@@ -416,8 +419,30 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _check_runtime_owner() -> None:
+    control_url = os.getenv("BLONDON_COMMUNITIES_OWNER_CONTROL_URL")
+    if not control_url:
+        return
+    secret = os.getenv("UK_AQ_EDGE_UPSTREAM_SECRET")
+    try:
+        url = urlsplit(control_url)
+        if (not secret or url.scheme != "https" or not url.hostname or url.username
+                or url.password or url.query or url.fragment or url.path != "/communities/owner"):
+            raise ValueError()
+        with requests.get(
+            control_url, headers={"x-uk-aq-upstream-auth": secret, "Cache-Control": "no-store"},
+            timeout=5, allow_redirects=False,
+        ) as response:
+            if response.status_code == 200 and response.json().get("owner") == "cloud_run":
+                return
+    except (requests.RequestException, ValueError, AttributeError):
+        pass
+    raise SystemExit("Communities legacy runtime is fenced or ownership is unavailable.")
+
+
 def main() -> int:
     args = parse_args()
+    _check_runtime_owner()
     if args.window_hours <= 0 or args.batch_size <= 0 or args.initial_days <= 0:
         raise ValueError("Window, batch size and initial days must be positive")
     if args.limit is not None and args.limit <= 0:

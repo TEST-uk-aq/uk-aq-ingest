@@ -1,0 +1,13 @@
+{
+  "name": "uk-aq-blondon-communities-do",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@supabase/supabase-js": "2.49.8",
+    "esbuild": "0.25.12",
+    "postgres": "3.4.7"
+  }
+}
