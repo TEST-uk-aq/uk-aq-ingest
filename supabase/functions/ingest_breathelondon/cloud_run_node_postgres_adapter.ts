@@ -38,7 +38,10 @@ class NodePostgresCommunitiesDatabaseClient
       database: this.connection.database,
       user: this.connection.user,
       password: this.connection.password,
-      ssl: { rejectUnauthorized: true },
+      ssl: {
+        ca: this.connection.caCertificatePem,
+        rejectUnauthorized: true,
+      },
       connectionTimeoutMillis: 0,
       application_name: "uk_aq_blondon_communities_ingest",
       keepAlive: true,

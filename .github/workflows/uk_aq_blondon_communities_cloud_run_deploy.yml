@@ -85,6 +85,7 @@ jobs:
       BLONDON_COMMUNITIES_API_KEY: ${{ secrets.BLONDON_COMMUNITIES_API_KEY }}
       UK_AQ_GCP_CLOUD_RUN_DATABASE_URL: ${{ secrets.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL }}
       UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL: ${{ secrets.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL }}
+      UK_AQ_INGESTDB_CA_BASE64: ${{ vars.UK_AQ_INGESTDB_CA_BASE64 || '' }}
       SB_SECRET_KEY_SECRET_NAME: ${{ vars.SB_SECRET_KEY_SECRET_NAME || 'SB_SECRET_KEY' }}
       OBS_AQIDB_SECRET_KEY_SECRET_NAME: ${{ vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
       UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME || vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
@@ -192,6 +193,38 @@ jobs:
               echo "Communities optimised database secret name must stay distinct from the shared database secret."
               exit 1
             fi
+            if [ -z "${UK_AQ_INGESTDB_CA_BASE64:-}" ]; then
+              echo "Optimised Communities mode requires the UK_AQ_INGESTDB_CA_BASE64 GitHub variable."
+              exit 1
+            fi
+            if ! python3 - <<'PYCODE' | openssl x509 -noout >/dev/null 2>&1
+          import base64
+          import binascii
+          import os
+          import re
+          import sys
+
+          encoded = os.environ.get("UK_AQ_INGESTDB_CA_BASE64", "")
+          base64_pattern = r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?"
+          if not encoded or len(encoded) % 4 or not re.fullmatch(base64_pattern, encoded):
+              raise SystemExit("CA must be non-empty single-line standard Base64.")
+          try:
+              pem_bytes = base64.b64decode(encoded, validate=True)
+              pem = pem_bytes.decode("ascii")
+          except (binascii.Error, UnicodeDecodeError, ValueError):
+              raise SystemExit("CA must decode to an ASCII PEM certificate.")
+          if base64.b64encode(pem_bytes).decode("ascii") != encoded:
+              raise SystemExit("CA must use canonical standard Base64 encoding.")
+          pem_pattern = r"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\r?\n?"
+          if not re.fullmatch(pem_pattern, pem) or pem.count("-----BEGIN CERTIFICATE-----") != 1:
+              raise SystemExit("CA must contain exactly one PEM certificate.")
+          sys.stdout.buffer.write(pem_bytes)
+          PYCODE
+            then
+              echo "UK_AQ_INGESTDB_CA_BASE64 is not valid Base64-encoded PEM certificate material."
+              exit 1
+            fi
+            echo "Validated non-secret IngestDB CA configuration for optimised mode."
             python3 - <<'PYCODE'
           import os
           import re
@@ -500,8 +533,11 @@ jobs:
           add_env BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT
           add_env BLONDON_COMMUNITIES_DB_TRANSACTION_MODE
           if [ "${BLONDON_COMMUNITIES_DB_TRANSACTION_MODE}" = "optimised" ]; then
+            add_env UK_AQ_INGESTDB_CA_BASE64
             effective_db_expected_role="uk_aq_blondon_communities_runtime"
           else
+            # The complete environment file omits this value to clear any stale
+            # optimised-mode CA binding when the service rolls back to legacy.
             effective_db_expected_role="uk_aq_gcp_cloud_run_runtime"
           fi
           env_updates+=("BLONDON_COMMUNITIES_DB_EXPECTED_ROLE=${effective_db_expected_role}")
@@ -590,7 +626,7 @@ jobs:
           )
           if [ -n "${ENV_FILE}" ]; then
             # A complete env file replaces the previous revision's plain env vars,
-            # including the two retired Communities transport settings.
+            # including retired settings and any stale optimised-mode CA binding.
             CMD+=(--env-vars-file "${ENV_FILE}")
           fi
           if [ -n "${SECRET_CSV}" ]; then
@@ -632,19 +668,26 @@ jobs:
           if any(key in env for key in retired):
               raise SystemExit("Retired Communities transport settings remain in Cloud Run")
           if tx_mode == "optimised":
+              ca_entry = env.get("UK_AQ_INGESTDB_CA_BASE64", {})
+              expected_ca = os.environ.get("UK_AQ_INGESTDB_CA_BASE64", "")
+              if not expected_ca or ca_entry.get("value") != expected_ca or ca_entry.get("valueFrom"):
+                  raise SystemExit("Cloud Run optimised Communities CA binding is missing or mismatched")
               if "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL" in env:
                   raise SystemExit("Optimised Communities must not receive the shared database secret")
               db_binding = env.get("UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL", {}).get("valueFrom", {}).get("secretKeyRef", {}).get("name", "")
               expected_secret = os.environ["UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME"].rsplit("/", 1)[-1]
               if not db_binding or db_binding.rsplit("/", 1)[-1] != expected_secret:
                   raise SystemExit("Cloud Run optimised Communities database secret binding does not match dedicated secret")
-          elif profile != "postgrest" or read_transport == "database":
-              if "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL" in env:
-                  raise SystemExit("Legacy Communities mode must not receive the dedicated database secret")
-              db_binding = env.get("UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", {}).get("valueFrom", {}).get("secretKeyRef", {}).get("name", "")
-              expected_secret = os.environ["UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME"].rsplit("/", 1)[-1]
-              if not db_binding or db_binding.rsplit("/", 1)[-1] != expected_secret:
-                  raise SystemExit("Cloud Run pooled database secret binding is missing or mismatched")
+          else:
+              if "UK_AQ_INGESTDB_CA_BASE64" in env:
+                  raise SystemExit("Legacy Communities mode must not retain the IngestDB CA binding")
+              if profile != "postgrest" or read_transport == "database":
+                  if "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL" in env:
+                      raise SystemExit("Legacy Communities mode must not receive the dedicated database secret")
+                  db_binding = env.get("UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", {}).get("valueFrom", {}).get("secretKeyRef", {}).get("name", "")
+                  expected_secret = os.environ["UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME"].rsplit("/", 1)[-1]
+                  if not db_binding or db_binding.rsplit("/", 1)[-1] != expected_secret:
+                      raise SystemExit("Cloud Run pooled database secret binding is missing or mismatched")
           print(f"Verified Communities profile={profile}, timeseries_read_transport={read_transport}, db_transaction_mode={tx_mode}, expected_role={expected_role}, and retired settings absent")
           ' <<< "${service_json}"
 

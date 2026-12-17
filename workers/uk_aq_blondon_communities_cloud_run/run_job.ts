@@ -971,6 +971,7 @@ async function main(): Promise<void> {
     "UK_AIR_ERROR_DROPBOX_FOLDER", "BLONDON_COMMUNITIES_ERROR_DROPBOX_FOLDER",
     "UK_AQ_DROPBOX_ROOT", "DROPBOX_APP_KEY", "DROPBOX_APP_SECRET", "DROPBOX_REFRESH_TOKEN",
     "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL",
+    "UK_AQ_INGESTDB_CA_BASE64",
     "INGESTDB_RETENTION_DAYS",
     "OBSERVS_WRITE_MODE", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT",
     "GCP_OBSERVS_PUBSUB_TOPIC", "UK_AQ_ENV_NAME",
@@ -996,6 +997,16 @@ async function main(): Promise<void> {
   const transactionMode = resolveCommunitiesDatabaseTransactionMode(
     childEnv.BLONDON_COMMUNITIES_DB_TRANSACTION_MODE,
   );
+  const ingestDbCaBase64 = childEnv.UK_AQ_INGESTDB_CA_BASE64;
+  delete childEnv.UK_AQ_INGESTDB_CA_BASE64;
+  if (transactionMode === "optimised") {
+    if (!ingestDbCaBase64) {
+      throw new Error(
+        "Optimised Communities mode requires UK_AQ_INGESTDB_CA_BASE64.",
+      );
+    }
+    childEnv.UK_AQ_INGESTDB_CA_BASE64 = ingestDbCaBase64;
+  }
   resolveCommunitiesExpectedDatabaseRole(
     transactionMode,
     childEnv.BLONDON_COMMUNITIES_DB_EXPECTED_ROLE,

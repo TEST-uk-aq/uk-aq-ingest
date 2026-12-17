@@ -6,6 +6,7 @@ export type CommunitiesOptimisedDatabaseConnection = {
   database: "postgres";
   user: string;
   password: string;
+  caCertificatePem: string;
 };
 
 const LEGACY_ROLE = "uk_aq_gcp_cloud_run_runtime";
@@ -13,6 +14,68 @@ const OPTIMISED_ROLE = "uk_aq_blondon_communities_runtime";
 const SUPABASE_PROJECT_REF = /^[a-z0-9]{20}$/;
 const SUPABASE_POOLER_HOST =
   /^aws-[0-9]+-[a-z0-9]+(?:-[a-z0-9]+)*\.pooler\.supabase\.com$/;
+const STANDARD_BASE64 =
+  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+export function decodeCommunitiesIngestDbCaBase64(
+  encoded: string | undefined,
+): string {
+  const invalid = () =>
+    new Error(
+      "UK_AQ_INGESTDB_CA_BASE64 must contain a single-line standard Base64 PEM certificate.",
+    );
+  if (
+    !encoded || encoded.length % 4 !== 0 || !STANDARD_BASE64.test(encoded)
+  ) {
+    throw invalid();
+  }
+
+  let binary: string;
+  try {
+    binary = atob(encoded);
+  } catch {
+    throw invalid();
+  }
+  if (btoa(binary) !== encoded) throw invalid();
+
+  let pem: string;
+  try {
+    pem = new TextDecoder("utf-8", { fatal: true }).decode(
+      Uint8Array.from(binary, (character) => character.charCodeAt(0)),
+    );
+  } catch {
+    throw invalid();
+  }
+
+  const normalizedPem = pem.trim();
+  const blockPattern =
+    /-----BEGIN CERTIFICATE-----([\s\S]*?)-----END CERTIFICATE-----/g;
+  const blocks = [...normalizedPem.matchAll(blockPattern)];
+  if (
+    blocks.length === 0 ||
+    normalizedPem.replace(blockPattern, "").trim() !== ""
+  ) {
+    throw invalid();
+  }
+  for (const block of blocks) {
+    const certificateBase64 = (block[1] ?? "").replace(/\s/g, "");
+    if (
+      !certificateBase64 || certificateBase64.length % 4 !== 0 ||
+      !STANDARD_BASE64.test(certificateBase64)
+    ) {
+      throw invalid();
+    }
+    try {
+      const certificateBinary = atob(certificateBase64);
+      if (!certificateBinary || btoa(certificateBinary) !== certificateBase64) {
+        throw invalid();
+      }
+    } catch {
+      throw invalid();
+    }
+  }
+  return normalizedPem;
+}
 
 export function resolveCommunitiesDatabaseTransactionMode(
   raw: string | undefined,
@@ -49,6 +112,7 @@ export function validateCommunitiesOptimisedDatabaseConfiguration(input: {
   expectedRole: string;
   databaseUrl: string;
   supabaseUrl: string;
+  ingestDbCaBase64: string | undefined;
 }): CommunitiesOptimisedDatabaseConnection {
   if (input.writeProfile !== "all_database") {
     throw new Error(
@@ -60,6 +124,10 @@ export function validateCommunitiesOptimisedDatabaseConfiguration(input: {
       `BLONDON_COMMUNITIES_DB_EXPECTED_ROLE must be ${OPTIMISED_ROLE} in optimised mode.`,
     );
   }
+
+  const caCertificatePem = decodeCommunitiesIngestDbCaBase64(
+    input.ingestDbCaBase64,
+  );
 
   try {
     if (/[?#]/.test(input.supabaseUrl) || /[?#]/.test(input.databaseUrl)) {
@@ -103,6 +171,7 @@ export function validateCommunitiesOptimisedDatabaseConfiguration(input: {
       database: "postgres",
       user: username,
       password,
+      caCertificatePem,
     };
   } catch {
     throw new Error(

@@ -55,6 +55,7 @@ type DatabaseTimeseriesRow = Omit<
 
 const LEGACY_DATABASE_URL_ENV = "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL";
 const OPTIMISED_DATABASE_URL_ENV = "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL";
+const OPTIMISED_DATABASE_CA_ENV = "UK_AQ_INGESTDB_CA_BASE64";
 const TRANSACTION_MODE_ENV = "BLONDON_COMMUNITIES_DB_TRANSACTION_MODE";
 const EXPECTED_ROLE_ENV = "BLONDON_COMMUNITIES_DB_EXPECTED_ROLE";
 const QUERY_TIMEOUT_MS = 30_000;
@@ -307,6 +308,7 @@ function requiredOptimisedDatabaseConnection(
     expectedRole,
     databaseUrl,
     supabaseUrl: (Deno.env.get("SUPABASE_URL") ?? "").trim(),
+    ingestDbCaBase64: Deno.env.get(OPTIMISED_DATABASE_CA_ENV),
   });
 }
 
@@ -426,11 +428,18 @@ function getCommunitiesDatabaseClient(
   if (existing) {
     return existing;
   }
+  const optimisedConnection = mode === "optimised"
+    ? requiredOptimisedDatabaseConnection(expectedRole)
+    : null;
   scope?.connect();
   const client = postgres(requiredDatabaseUrl(mode, expectedRole), {
     max: 1,
     prepare: false,
-    ssl: scope ? "verify-full" : "require",
+    ssl: optimisedConnection
+      ? { ca: optimisedConnection.caCertificatePem, rejectUnauthorized: true }
+      : scope
+      ? "verify-full"
+      : "require",
     connect_timeout: 10,
     idle_timeout: scope ? 0 : 5,
     max_lifetime: scope ? 0 : 300,

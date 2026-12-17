@@ -56,6 +56,7 @@ const JOB_ENV_KEYS = [
   "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT", "BLONDON_COMMUNITIES_DB_TRANSACTION_MODE",
   "BLONDON_COMMUNITIES_DB_EXPECTED_ROLE", "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL",
   "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL",
+  "UK_AQ_INGESTDB_CA_BASE64",
   "INGESTDB_RETENTION_DAYS", "OBSERVS_WRITE_MODE", "GCP_PROJECT_ID",
   "GOOGLE_CLOUD_PROJECT", "GCP_OBSERVS_PUBSUB_TOPIC", "OBSERVS_PUBSUB_PUBLISH_BATCH_SIZE",
   "OBS_AQIDB_SUPABASE_URL", "OBS_AQIDB_SECRET_KEY", "OBS_AQIDB_RPC_SCHEMA",
@@ -354,6 +355,16 @@ async function runJob(
   const transactionMode = resolveCommunitiesDatabaseTransactionMode(
     childEnv.BLONDON_COMMUNITIES_DB_TRANSACTION_MODE,
   );
+  const ingestDbCaBase64 = childEnv.UK_AQ_INGESTDB_CA_BASE64;
+  delete childEnv.UK_AQ_INGESTDB_CA_BASE64;
+  if (transactionMode === "optimised") {
+    if (!ingestDbCaBase64) {
+      throw new Error(
+        "Optimised Communities mode requires UK_AQ_INGESTDB_CA_BASE64.",
+      );
+    }
+    childEnv.UK_AQ_INGESTDB_CA_BASE64 = ingestDbCaBase64;
+  }
   resolveCommunitiesExpectedDatabaseRole(
     transactionMode,
     childEnv.BLONDON_COMMUNITIES_DB_EXPECTED_ROLE,
