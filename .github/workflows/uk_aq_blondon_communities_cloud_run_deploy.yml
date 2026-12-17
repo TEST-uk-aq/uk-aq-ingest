@@ -69,6 +69,8 @@ jobs:
       BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS: ${{ vars.BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS || '300' }}
       BLONDON_COMMUNITIES_WRITE_PROFILE: ${{ vars.BLONDON_COMMUNITIES_WRITE_PROFILE }}
       BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT: ${{ vars.BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT || 'postgrest' }}
+      BLONDON_COMMUNITIES_DB_TRANSACTION_MODE: ${{ vars.BLONDON_COMMUNITIES_DB_TRANSACTION_MODE || 'legacy' }}
+      BLONDON_COMMUNITIES_DB_EXPECTED_ROLE: ${{ vars.BLONDON_COMMUNITIES_DB_EXPECTED_ROLE || '' }}
       BLONDON_COMMUNITIES_IN_FLIGHT_TIMEOUT_MINUTES: ${{ vars.BLONDON_COMMUNITIES_IN_FLIGHT_TIMEOUT_MINUTES || '14' }}
       BLONDON_COMMUNITIES_CLAIM_TIMEOUT_MINUTES: ${{ vars.BLONDON_COMMUNITIES_CLAIM_TIMEOUT_MINUTES || '14' }}
       BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL: ${{ vars.BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL || '' }}
@@ -82,11 +84,13 @@ jobs:
       OBS_AQIDB_SECRET_KEY: ${{ secrets.OBS_AQIDB_SECRET_KEY }}
       BLONDON_COMMUNITIES_API_KEY: ${{ secrets.BLONDON_COMMUNITIES_API_KEY }}
       UK_AQ_GCP_CLOUD_RUN_DATABASE_URL: ${{ secrets.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL }}
+      UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL: ${{ secrets.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL }}
       SB_SECRET_KEY_SECRET_NAME: ${{ vars.SB_SECRET_KEY_SECRET_NAME || 'SB_SECRET_KEY' }}
       OBS_AQIDB_SECRET_KEY_SECRET_NAME: ${{ vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
       UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME: ${{ vars.UK_AQ_SERVICE_EGRESS_METRICS_SB_SECRET_KEY_SECRET_NAME || vars.OBS_AQIDB_SECRET_KEY_SECRET_NAME || 'OBS_AQIDB_SECRET_KEY' }}
       BLONDON_COMMUNITIES_API_KEY_SECRET_NAME: ${{ vars.BLONDON_COMMUNITIES_API_KEY_SECRET_NAME || 'BLONDON_COMMUNITIES_API_KEY' }}
       UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME: ${{ vars.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME || 'UK_AQ_GCP_CLOUD_RUN_DATABASE_URL' }}
+      UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME: ${{ vars.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME || 'UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL' }}
       GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
       GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
       GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
@@ -157,15 +161,89 @@ jobs:
               exit 1
               ;;
           esac
-          if [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "postgrest" ] ||
-             [ "${BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT}" = "database" ]; then
-            if [ -z "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL:-}" ]; then
-              echo "Communities pooled reads or writes require UK_AQ_GCP_CLOUD_RUN_DATABASE_URL."
+          case "${BLONDON_COMMUNITIES_DB_TRANSACTION_MODE}" in
+            legacy|optimised) ;;
+            *)
+              echo "BLONDON_COMMUNITIES_DB_TRANSACTION_MODE must be exactly legacy or optimised."
+              exit 1
+              ;;
+          esac
+          if [ "${BLONDON_COMMUNITIES_DB_TRANSACTION_MODE}" = "optimised" ]; then
+            if [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "all_database" ]; then
+              echo "Optimised Communities database mode requires BLONDON_COMMUNITIES_WRITE_PROFILE=all_database."
               exit 1
             fi
-            if [ -z "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME:-}" ]; then
-              echo "Communities pooled reads or writes require UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME."
+            if [ "${BLONDON_COMMUNITIES_DB_EXPECTED_ROLE}" != "uk_aq_blondon_communities_runtime" ]; then
+              echo "BLONDON_COMMUNITIES_DB_EXPECTED_ROLE must be uk_aq_blondon_communities_runtime when optimised mode is selected."
               exit 1
+            fi
+            if [ -z "${UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL:-}" ]; then
+              echo "Communities optimised database mode requires UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL."
+              exit 1
+            fi
+            if [ -z "${UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME:-}" ]; then
+              echo "Communities optimised database mode requires UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME."
+              exit 1
+            fi
+            dedicated_secret_leaf="${UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME##*/}"
+            shared_secret_leaf="${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME##*/}"
+            if [ "${dedicated_secret_leaf}" = "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL" ] ||
+               [ "${dedicated_secret_leaf}" = "${shared_secret_leaf}" ]; then
+              echo "Communities optimised database secret name must stay distinct from the shared database secret."
+              exit 1
+            fi
+            python3 - <<'PYCODE'
+          import os
+          import re
+          from urllib.parse import unquote, urlparse
+
+          try:
+              raw_db_url = os.environ["UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL"].strip()
+              raw_project_url = os.environ["SUPABASE_URL"].strip()
+              if any(mark in raw_db_url for mark in "?#") or any(mark in raw_project_url for mark in "?#"):
+                  raise ValueError("URL parameters are not supported")
+              db = urlparse(raw_db_url)
+              project = urlparse(raw_project_url)
+              db_port = db.port
+              project_port = project.port
+          except ValueError:
+              raise SystemExit("Communities optimised database or Supabase URL is malformed.")
+          project_match = re.fullmatch(r"([a-z0-9]{20})\.supabase\.co", project.hostname or "")
+          pooler_match = re.fullmatch(r"aws-[0-9]+-[a-z0-9]+(?:-[a-z0-9]+)*\.pooler\.supabase\.com", db.hostname or "")
+          encoded_username = db.username or ""
+          encoded_password = db.password or ""
+          invalid_escape = re.compile(r"%(?![0-9a-fA-F]{2})")
+          if invalid_escape.search(encoded_username) or invalid_escape.search(encoded_password):
+              raise SystemExit("Communities optimised database URL contains malformed encoded credentials.")
+          username = unquote(db.username or "")
+          password = unquote(db.password or "")
+          database_name = unquote(db.path[1:]) if db.path.startswith("/") else ""
+          expected_user = f"uk_aq_blondon_communities_runtime.{project_match.group(1)}" if project_match else ""
+          if (
+              project.scheme != "https" or not project_match or project.username or project.password or
+              project_port not in (None, 443) or project.path not in ("", "/") or project.query or project.fragment or
+              db.scheme not in ("postgres", "postgresql") or db_port != 6543 or not pooler_match or
+              username != expected_user or not password or database_name != "postgres" or db.path.count("/") != 1 or db.query or db.fragment
+          ):
+              raise SystemExit("Communities optimised database URL must identify the TEST project's role-scoped transaction pooler, database postgres, with no URL parameters.")
+          print("Validated non-secret Communities optimised database secret shape.")
+          PYCODE
+          else
+            if [ -n "${BLONDON_COMMUNITIES_DB_EXPECTED_ROLE:-}" ] &&
+               [ "${BLONDON_COMMUNITIES_DB_EXPECTED_ROLE}" != "uk_aq_gcp_cloud_run_runtime" ]; then
+              echo "BLONDON_COMMUNITIES_DB_EXPECTED_ROLE must be uk_aq_gcp_cloud_run_runtime when legacy mode is selected."
+              exit 1
+            fi
+            if [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "postgrest" ] ||
+               [ "${BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT}" = "database" ]; then
+              if [ -z "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL:-}" ]; then
+                echo "Communities pooled reads or writes require UK_AQ_GCP_CLOUD_RUN_DATABASE_URL."
+                exit 1
+              fi
+              if [ -z "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME:-}" ]; then
+                echo "Communities pooled reads or writes require UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME."
+                exit 1
+              fi
             fi
           fi
           observs_mode="$(printf '%s' "${OBSERVS_WRITE_MODE:-}" | tr '[:upper:]' '[:lower:]')"
@@ -328,11 +406,13 @@ jobs:
           upsert_secret "${SB_SECRET_KEY_SECRET_NAME}" "${SB_SECRET_KEY}" 1
           upsert_secret "UK_AQ_EDGE_UPSTREAM_SECRET" "${UK_AQ_EDGE_UPSTREAM_SECRET}" 1
           upsert_secret "${BLONDON_COMMUNITIES_API_KEY_SECRET_NAME}" "${BLONDON_COMMUNITIES_API_KEY}" 1
-          if [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "postgrest" ] ||
-             [ "${BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT}" = "database" ]; then
+          if [ "${BLONDON_COMMUNITIES_DB_TRANSACTION_MODE}" = "optimised" ]; then
+            upsert_secret "${UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME}" "${UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL}" 1
+          elif [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "postgrest" ] ||
+               [ "${BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT}" = "database" ]; then
             upsert_secret "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME}" "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL}" 1
           else
-            echo "Skipping shared database secret sync (Communities reads and writes use postgrest)."
+            echo "Skipping database secret sync (Communities reads and writes use postgrest)."
           fi
           observs_mode="$(printf '%s' "${OBSERVS_WRITE_MODE:-}" | tr '[:upper:]' '[:lower:]')"
           if [ "${observs_mode}" = "direct" ]; then
@@ -418,6 +498,13 @@ jobs:
           add_env BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS
           add_env BLONDON_COMMUNITIES_WRITE_PROFILE
           add_env BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT
+          add_env BLONDON_COMMUNITIES_DB_TRANSACTION_MODE
+          if [ "${BLONDON_COMMUNITIES_DB_TRANSACTION_MODE}" = "optimised" ]; then
+            effective_db_expected_role="uk_aq_blondon_communities_runtime"
+          else
+            effective_db_expected_role="uk_aq_gcp_cloud_run_runtime"
+          fi
+          env_updates+=("BLONDON_COMMUNITIES_DB_EXPECTED_ROLE=${effective_db_expected_role}")
           add_env BLONDON_COMMUNITIES_IN_FLIGHT_TIMEOUT_MINUTES
           add_env BLONDON_COMMUNITIES_CLAIM_TIMEOUT_MINUTES
           add_env BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL
@@ -439,11 +526,13 @@ jobs:
           add_secret_binding "UK_AQ_EDGE_UPSTREAM_SECRET" "UK_AQ_EDGE_UPSTREAM_SECRET" 1
           add_secret_binding "SB_SECRET_KEY" "${SB_SECRET_KEY_SECRET_NAME}" 1
           add_secret_binding "BLONDON_COMMUNITIES_API_KEY" "${BLONDON_COMMUNITIES_API_KEY_SECRET_NAME}" 1
-          if [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "postgrest" ] ||
-             [ "${BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT}" = "database" ]; then
+          if [ "${BLONDON_COMMUNITIES_DB_TRANSACTION_MODE}" = "optimised" ]; then
+            add_secret_binding "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL" "${UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME}" 1
+          elif [ "${BLONDON_COMMUNITIES_WRITE_PROFILE}" != "postgrest" ] ||
+               [ "${BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT}" = "database" ]; then
             add_secret_binding "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL" "${UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME}" 1
           else
-            echo "Skipping shared database secret binding (Communities reads and writes use postgrest)."
+            echo "Skipping database secret binding (Communities reads and writes use postgrest)."
           fi
           if [ "${observs_mode}" = "direct" ]; then
             add_secret_binding "OBS_AQIDB_SECRET_KEY" "${OBS_AQIDB_SECRET_KEY_SECRET_NAME}" 1
@@ -525,15 +614,38 @@ jobs:
           read_transport = os.environ[read_key]
           if env.get(read_key, {}).get("value") != read_transport:
               raise SystemExit("Cloud Run Communities timeseries read transport does not match the selected transport")
+          tx_mode_key = "BLONDON_COMMUNITIES_DB_TRANSACTION_MODE"
+          tx_mode = os.environ[tx_mode_key]
+          if env.get(tx_mode_key, {}).get("value") != tx_mode:
+              raise SystemExit("Cloud Run Communities database transaction mode does not match the selected mode")
+          expected_role = (
+              "uk_aq_blondon_communities_runtime"
+              if tx_mode == "optimised"
+              else "uk_aq_gcp_cloud_run_runtime"
+          )
+          if env.get("BLONDON_COMMUNITIES_DB_EXPECTED_ROLE", {}).get("value") != expected_role:
+              raise SystemExit("Cloud Run Communities expected database role does not match the selected mode")
           retired = (
               "BLONDON_COMMUNITIES_INGESTDB_WRITE_TRANSPORT",
               "BLONDON_COMMUNITIES_CHECKPOINT_WRITE_TRANSPORT",
           )
           if any(key in env for key in retired):
               raise SystemExit("Retired Communities transport settings remain in Cloud Run")
-          if (profile != "postgrest" or read_transport == "database") and "valueFrom" not in env.get("UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", {}):
-              raise SystemExit("Cloud Run pooled database secret binding is missing")
-          print(f"Verified Communities profile={profile}, timeseries_read_transport={read_transport}, and retired settings absent")
+          if tx_mode == "optimised":
+              if "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL" in env:
+                  raise SystemExit("Optimised Communities must not receive the shared database secret")
+              db_binding = env.get("UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL", {}).get("valueFrom", {}).get("secretKeyRef", {}).get("name", "")
+              expected_secret = os.environ["UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL_SECRET_NAME"].rsplit("/", 1)[-1]
+              if not db_binding or db_binding.rsplit("/", 1)[-1] != expected_secret:
+                  raise SystemExit("Cloud Run optimised Communities database secret binding does not match dedicated secret")
+          elif profile != "postgrest" or read_transport == "database":
+              if "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL" in env:
+                  raise SystemExit("Legacy Communities mode must not receive the dedicated database secret")
+              db_binding = env.get("UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", {}).get("valueFrom", {}).get("secretKeyRef", {}).get("name", "")
+              expected_secret = os.environ["UK_AQ_GCP_CLOUD_RUN_DATABASE_URL_SECRET_NAME"].rsplit("/", 1)[-1]
+              if not db_binding or db_binding.rsplit("/", 1)[-1] != expected_secret:
+                  raise SystemExit("Cloud Run pooled database secret binding is missing or mismatched")
+          print(f"Verified Communities profile={profile}, timeseries_read_transport={read_transport}, db_transaction_mode={tx_mode}, expected_role={expected_role}, and retired settings absent")
           ' <<< "${service_json}"
 
       - name: Verify service labels

@@ -10,6 +10,10 @@ import {
   uploadErrorLogJsonToDropbox,
 } from "../shared/dropbox_error_log.ts";
 import { startObservsPublishBroker } from "./observs_publish_broker.ts";
+import {
+  resolveCommunitiesDatabaseTransactionMode,
+  resolveCommunitiesExpectedDatabaseRole,
+} from "../../supabase/functions/_shared/blondon_communities_db_config.ts";
 
 configureServiceEgressMetrics("ingest.blondon_communities");
 
@@ -56,10 +60,14 @@ const REQUEST_PAYLOAD_RAW = (Deno.env.get("BLONDON_COMMUNITIES_REQUEST_PAYLOAD")
 const REQUEST_PAYLOAD_OVERRIDES = parseRequestPayload(REQUEST_PAYLOAD_RAW);
 const CRON_SECRET = crypto.randomUUID() + crypto.randomUUID();
 const BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH =
-  "/app/runtime/ingest_blondon_communities/index.ts";
+  "/app/runtime/ingest_blondon_communities/cloud_run_ingest.ts";
 
-function configuredDestination(key: string, protocol = "https:"): string {
-  const raw = Deno.env.get(key) || "";
+function configuredDestination(
+  key: string,
+  protocol = "https:",
+  configuredRaw?: string,
+): string {
+  const raw = configuredRaw ?? Deno.env.get(key) ?? "";
   let url: URL;
   try {
     url = new URL(raw);
@@ -795,15 +803,22 @@ function logSummary(message: string, details: Record<string, unknown>): void {
   );
 }
 
-function validationTiming(raw: unknown): Record<string, number> | null {
+function validationTiming(raw: unknown): Record<string, number | string> | null {
   const value = toObject(raw);
   if (!value) return null;
-  const result: Record<string, number> = {};
-  for (const key of ["calls", "total_ms", "failed", "total_with_backoff_ms"]) {
+  const result: Record<string, number | string> = {};
+  for (const key of [
+    "calls", "total_ms", "failed", "queue_ms", "execution_ms",
+    "guard_failures", "server_cancellations", "client_timeouts",
+    "total_with_backoff_ms",
+  ]) {
     const number = value[key];
     if (typeof number === "number" && Number.isFinite(number) && number >= 0) {
       result[key] = number;
     }
+  }
+  if (["postgres.js", "node-postgres", "mixed"].includes(String(value.driver_mode))) {
+    result.driver_mode = String(value.driver_mode);
   }
   return result;
 }
@@ -814,10 +829,16 @@ function validationDiagnostics(raw: unknown): Record<string, unknown> | null {
   const database = toObject(value.database);
   return {
     source_api: validationTiming(value.source_api),
-    database: Object.fromEntries(
-      ["timeseries_references", "observations", "species_checkpoints", "station_checkpoints", "latest_values"]
-        .map((key) => [key, validationTiming(database?.[key])]),
-    ),
+    database: {
+      transaction_mode: typeof database?.transaction_mode === "string"
+        ? database.transaction_mode
+        : null,
+      session_verifications: validationTiming(database?.session_verifications),
+      ...Object.fromEntries(
+        ["timeseries_references", "observations", "species_checkpoints", "station_checkpoints", "latest_values"]
+          .map((key) => [key, validationTiming(database?.[key])]),
+      ),
+    },
   };
 }
 
@@ -942,12 +963,15 @@ async function main(): Promise<void> {
     "BLONDON_COMMUNITIES_SERVICE_LABEL", "BLONDON_COMMUNITIES_USER_AGENT",
     "BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS", "BLONDON_COMMUNITIES_WRITE_PROFILE",
     "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT",
+    "BLONDON_COMMUNITIES_DB_TRANSACTION_MODE",
+    "BLONDON_COMMUNITIES_DB_EXPECTED_ROLE",
     "BLONDON_COMMUNITIES_RAW_DROPBOX_ALLOWED_SUPABASE_URL",
     "BLONDON_COMMUNITIES_ERROR_DROPBOX_ALLOWED_SUPABASE_URL",
     "UK_AIR_RAW_DROPBOX_ALLOWED_SUPABASE_URL", "UK_AIR_ERROR_DROPBOX_ALLOWED_SUPABASE_URL",
     "UK_AIR_ERROR_DROPBOX_FOLDER", "BLONDON_COMMUNITIES_ERROR_DROPBOX_FOLDER",
     "UK_AQ_DROPBOX_ROOT", "DROPBOX_APP_KEY", "DROPBOX_APP_SECRET", "DROPBOX_REFRESH_TOKEN",
-    "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", "INGESTDB_RETENTION_DAYS",
+    "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL",
+    "INGESTDB_RETENTION_DAYS",
     "OBSERVS_WRITE_MODE", "GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT",
     "GCP_OBSERVS_PUBSUB_TOPIC", "UK_AQ_ENV_NAME",
     "OBSERVS_PUBSUB_PUBLISH_BATCH_SIZE", "OBS_AQIDB_SUPABASE_URL",
@@ -969,6 +993,52 @@ async function main(): Promise<void> {
     const value = Deno.env.get(key);
     if (value !== undefined) childEnv[key] = value;
   }
+  const transactionMode = resolveCommunitiesDatabaseTransactionMode(
+    childEnv.BLONDON_COMMUNITIES_DB_TRANSACTION_MODE,
+  );
+  resolveCommunitiesExpectedDatabaseRole(
+    transactionMode,
+    childEnv.BLONDON_COMMUNITIES_DB_EXPECTED_ROLE,
+  );
+  const writeProfile = childEnv.BLONDON_COMMUNITIES_WRITE_PROFILE;
+  if (
+    writeProfile !== "postgrest" && writeProfile !== "observations" &&
+    writeProfile !== "observations_checkpoints" && writeProfile !== "all_database"
+  ) {
+    throw new Error(
+      "BLONDON_COMMUNITIES_WRITE_PROFILE must be explicitly set to a supported profile.",
+    );
+  }
+  const readTransport = childEnv.BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT ??
+    "postgrest";
+  if (readTransport !== "postgrest" && readTransport !== "database") {
+    throw new Error(
+      "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT must be exactly postgrest or database.",
+    );
+  }
+  if (transactionMode === "optimised" && writeProfile !== "all_database") {
+    throw new Error(
+      "Optimised Communities database mode requires BLONDON_COMMUNITIES_WRITE_PROFILE=all_database.",
+    );
+  }
+  const sharedDatabaseUrl = childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL;
+  const dedicatedDatabaseUrl = childEnv.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL;
+  delete childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL;
+  delete childEnv.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL;
+  const databaseUrlKey = transactionMode === "optimised"
+    ? "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL"
+    : "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL";
+  const databaseRequired = transactionMode === "optimised" ||
+    writeProfile !== "postgrest" || readTransport === "database";
+  const selectedDatabaseUrl = transactionMode === "optimised"
+    ? dedicatedDatabaseUrl
+    : sharedDatabaseUrl;
+  if (databaseRequired) {
+    if (!selectedDatabaseUrl) {
+      throw new Error(`Missing required environment variable: ${databaseUrlKey}`);
+    }
+    childEnv[databaseUrlKey] = selectedDatabaseUrl;
+  }
   if (observsMode !== "direct") {
     delete childEnv.OBS_AQIDB_SECRET_KEY;
   }
@@ -988,8 +1058,10 @@ async function main(): Promise<void> {
     "api.dropbox.com:443",
     "content.dropboxapi.com:443",
   ];
-  if (childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL) {
-    destinations.push(configuredDestination("UK_AQ_GCP_CLOUD_RUN_DATABASE_URL", "postgres:"));
+  if (childEnv[databaseUrlKey]) {
+    destinations.push(
+      configuredDestination(databaseUrlKey, "postgres:", selectedDatabaseUrl),
+    );
   }
   if (observsMode === "direct") {
     destinations.push(configuredDestination("OBS_AQIDB_SUPABASE_URL"));
@@ -1009,8 +1081,11 @@ async function main(): Promise<void> {
   // Optional reads need permission even when the value is absent. The child
   // still receives only the values selected above in a cleared environment.
   const envPermissions = new Set([...candidateKeys, ...Object.keys(childEnv)]);
-  if (childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL) {
-    // postgres 3.4.7 reads unset libpq defaults even with an explicit URL.
+  const postgresJsDatabaseRequired = Boolean(childEnv[databaseUrlKey]) &&
+    (transactionMode === "legacy" || readTransport === "database");
+  if (postgresJsDatabaseRequired) {
+    // postgres 3.4.7 reads unset libpq defaults on its legacy write path and
+    // the explicitly selected Postgres.js reference-read path.
     for (const key of [
       "PGMAX_PIPELINE", "PGBACKOFF", "PGKEEP_ALIVE", "PGDEBUG", "PGPUBLICATIONS",
       "PGTARGET_SESSION_ATTRS", "PGAPPNAME", "PGTARGETSESSIONATTRS",
@@ -1019,24 +1094,46 @@ async function main(): Promise<void> {
       envPermissions.add(key);
     }
   }
+  if (transactionMode === "optimised") {
+    // pg@8.23.1 reads these optional defaults at import or connection setup,
+    // even when the adapter supplies its endpoint, password, TLS mode and
+    // application name directly.
+    // Permit those exact reads in the restricted child while keeping the names
+    // absent from its cleared environment so parent libpq values never pass on.
+    for (const key of [
+      "NODE_PG_FORCE_NATIVE",
+      "USER",
+      "PGBINARY",
+      "PGOPTIONS",
+      "PGSSLNEGOTIATION",
+      "PGCLIENT_ENCODING",
+      "PGREPLICATION",
+    ]) {
+      delete childEnv[key];
+      envPermissions.add(key);
+    }
+  }
 
   let server: Deno.ChildProcess;
+  const ingestArgs = [
+    "run",
+    "--cached-only",
+    "--no-config",
+    "--lock=/app/deno.lock",
+    "--no-prompt",
+    // The protected build checks the graph and seeds these HTTPS modules.
+    "--allow-import=deno.land:443,esm.sh:443",
+    "--deny-run",
+    "--deny-ffi",
+    "--allow-env=" + [...envPermissions].join(","),
+    "--allow-net=" + [...new Set(destinations)].join(","),
+    "--deny-net=metadata.google.internal:80,169.254.169.254:80",
+  ];
+  ingestArgs.push(BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH);
+
   try {
     server = new Deno.Command(Deno.execPath(), {
-      args: [
-        "run",
-        "--cached-only",
-        "--no-config",
-        "--no-prompt",
-        // The protected build checks the graph and seeds these HTTPS modules.
-        "--allow-import=deno.land:443,esm.sh:443",
-        "--deny-run",
-        "--deny-ffi",
-        "--allow-env=" + [...envPermissions].join(","),
-        "--allow-net=" + [...new Set(destinations)].join(","),
-        "--deny-net=metadata.google.internal:80,169.254.169.254:80",
-        BLONDON_COMMUNITIES_INGEST_SCRIPT_PATH,
-      ],
+      args: ingestArgs,
       env: childEnv,
       clearEnv: true,
       stdout: "null",

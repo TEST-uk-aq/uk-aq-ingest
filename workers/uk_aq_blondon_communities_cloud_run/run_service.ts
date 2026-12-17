@@ -7,6 +7,10 @@ import {
 } from "../../supabase/functions/_shared/service_egress_metrics.ts";
 
 import { legacyCommunitiesOwner } from "../../supabase/functions/ingest_breathelondon/ownership.ts";
+import {
+  resolveCommunitiesDatabaseTransactionMode,
+  resolveCommunitiesExpectedDatabaseRole,
+} from "../../supabase/functions/_shared/blondon_communities_db_config.ts";
 
 configureServiceEgressMetrics("ingest.blondon_communities");
 
@@ -20,7 +24,7 @@ if (
 }
 const RUN_JOB_SCRIPT =
   "/app/workers/uk_aq_blondon_communities_cloud_run/run_job.ts";
-const INGEST_SCRIPT_PATH = "/app/runtime/ingest_blondon_communities/index.ts";
+const INGEST_SCRIPT_PATH = "/app/runtime/ingest_blondon_communities/cloud_run_ingest.ts";
 const ALLOWED_TRIGGER_MODES = new Set(["safety", "task", "manual"]);
 const CHILD_TIMEOUT_MS = 14 * 60 * 1000;
 const CHILD_SHUTDOWN_GRACE_MS = 10 * 1000;
@@ -49,7 +53,9 @@ const JOB_ENV_KEYS = [
   "DROPBOX_REFRESH_TOKEN", "BLONDON_COMMUNITIES_API_KEY", "BLONDON_COMMUNITIES_BASE_URL",
   "BLONDON_COMMUNITIES_SERVICE_LABEL", "BLONDON_COMMUNITIES_USER_AGENT",
   "BLONDON_COMMUNITIES_MAX_RUNTIME_SECONDS", "BLONDON_COMMUNITIES_WRITE_PROFILE",
-  "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT", "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL",
+  "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT", "BLONDON_COMMUNITIES_DB_TRANSACTION_MODE",
+  "BLONDON_COMMUNITIES_DB_EXPECTED_ROLE", "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL",
+  "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL",
   "INGESTDB_RETENTION_DAYS", "OBSERVS_WRITE_MODE", "GCP_PROJECT_ID",
   "GOOGLE_CLOUD_PROJECT", "GCP_OBSERVS_PUBSUB_TOPIC", "OBSERVS_PUBSUB_PUBLISH_BATCH_SIZE",
   "OBS_AQIDB_SUPABASE_URL", "OBS_AQIDB_SECRET_KEY", "OBS_AQIDB_RPC_SCHEMA",
@@ -345,6 +351,52 @@ async function runJob(
     const value = Deno.env.get(key);
     if (value !== undefined) childEnv[key] = value;
   }
+  const transactionMode = resolveCommunitiesDatabaseTransactionMode(
+    childEnv.BLONDON_COMMUNITIES_DB_TRANSACTION_MODE,
+  );
+  resolveCommunitiesExpectedDatabaseRole(
+    transactionMode,
+    childEnv.BLONDON_COMMUNITIES_DB_EXPECTED_ROLE,
+  );
+  const writeProfile = childEnv.BLONDON_COMMUNITIES_WRITE_PROFILE;
+  const readTransport = childEnv.BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT ??
+    "postgrest";
+  if (
+    writeProfile !== "postgrest" && writeProfile !== "observations" &&
+    writeProfile !== "observations_checkpoints" && writeProfile !== "all_database"
+  ) {
+    throw new Error(
+      "BLONDON_COMMUNITIES_WRITE_PROFILE must be explicitly set to a supported profile.",
+    );
+  }
+  if (readTransport !== "postgrest" && readTransport !== "database") {
+    throw new Error(
+      "BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT must be exactly postgrest or database.",
+    );
+  }
+  if (transactionMode === "optimised" && writeProfile !== "all_database") {
+    throw new Error(
+      "Optimised Communities database mode requires BLONDON_COMMUNITIES_WRITE_PROFILE=all_database.",
+    );
+  }
+  const sharedDatabaseUrl = childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL;
+  const dedicatedDatabaseUrl = childEnv.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL;
+  delete childEnv.UK_AQ_GCP_CLOUD_RUN_DATABASE_URL;
+  delete childEnv.UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL;
+  const databaseUrlKey = transactionMode === "optimised"
+    ? "UK_AQ_BLONDON_COMMUNITIES_DATABASE_URL"
+    : "UK_AQ_GCP_CLOUD_RUN_DATABASE_URL";
+  const databaseRequired = transactionMode === "optimised" ||
+    writeProfile !== "postgrest" || readTransport === "database";
+  const selectedDatabaseUrl = transactionMode === "optimised"
+    ? dedicatedDatabaseUrl
+    : sharedDatabaseUrl;
+  if (databaseRequired) {
+    if (!selectedDatabaseUrl) {
+      throw new Error(`Missing required environment variable: ${databaseUrlKey}`);
+    }
+    childEnv[databaseUrlKey] = selectedDatabaseUrl;
+  }
   if (currentTaskName) {
     childEnv.BLONDON_COMMUNITIES_CURRENT_TASK_NAME = currentTaskName;
   }
@@ -354,6 +406,7 @@ async function runJob(
       "run",
       "--cached-only",
       "--no-config",
+      "--lock=/app/deno.lock",
       "--no-prompt",
       "--allow-env",
       "--allow-net",

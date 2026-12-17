@@ -34,12 +34,14 @@ import {
   updateCommunitiesLastValuesViaDatabase,
   upsertCommunitiesSpeciesCheckpointViaDatabase,
   upsertCommunitiesStationCheckpointsViaDatabase,
+  validateCommunitiesDatabaseConfiguration,
 } from "./breathelondon_database.ts";
 import { eligibleIngestTimestamp, ingestRetentionDays, ingestRetentionStart } from "../_shared/ingest_retention.ts";
 import {
   withPerformanceDiagnostics, performanceNow, performancePhase,
   performanceBudgetReached, performanceSnapshot, recordOperation,
   recordSourceRetry, recordSourceCycle, recordThrottleSleep,
+  setDatabaseTransactionMode,
 } from "./performance_diagnostics.ts";
 
 configureServiceEgressMetrics("ingest.blondon_communities");
@@ -225,6 +227,11 @@ const BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT = (() => {
   }
   return value;
 })();
+const BLONDON_COMMUNITIES_DB_TRANSACTION_MODE =
+  validateCommunitiesDatabaseConfiguration({
+    writeProfile: BLONDON_COMMUNITIES_WRITE_PROFILE,
+    timeseriesReadTransport: BLONDON_COMMUNITIES_TIMESERIES_READ_TRANSPORT,
+  });
 
 function resolveCommunitiesConnectorCode(raw: unknown): string {
   const value = typeof raw === "string" ? raw.trim() : "";
@@ -1954,6 +1961,7 @@ export async function handleCommunitiesRequest(
   }
 
   return await withPerformanceDiagnostics(async () => {
+  setDatabaseTransactionMode(BLONDON_COMMUNITIES_DB_TRANSACTION_MODE);
 
   const log = createLogBuffer();
   const dropboxConfig = loadDropboxConfig();

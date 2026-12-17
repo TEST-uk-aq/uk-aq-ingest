@@ -9,13 +9,28 @@ import { AsyncLocalStorage } from "node:async_hooks";
 // complete fetchJson cycles including retry sleeps. PostgREST and forwarding
 // durations may overlap when forwarding uses an IngestDB RPC. No identifiers,
 // request details, URLs, payloads or per-station records are retained.
+export type DatabaseTransactionMode = "legacy" | "optimised";
+
 export type Operation = {
   calls: number;
   total_ms: number;
   max_ms: number;
   failed: number;
 };
-export type DatabaseOperation = Operation & { queue_ms: number; execution_ms: number };
+export type DatabaseOperation = Operation & {
+  queue_ms: number;
+  execution_ms: number;
+  driver_mode: "postgres.js" | "node-postgres" | "mixed";
+  guard_failures: number;
+  server_cancellations: number;
+  client_timeouts: number;
+};
+export type DatabaseErrorKind =
+  | "guard_failure"
+  | "server_cancellation"
+  | "client_timeout"
+  | null;
+export type DatabaseDriverMode = "postgres.js" | "node-postgres";
 type CheckpointDatabaseOperation = DatabaseOperation & {
   transaction_stages: {
     samples: number;
@@ -29,7 +44,15 @@ function operation(): Operation {
   return { calls: 0, total_ms: 0, max_ms: 0, failed: 0 };
 }
 function databaseOperation(): DatabaseOperation {
-  return { ...operation(), queue_ms: 0, execution_ms: 0 };
+  return {
+    ...operation(),
+    queue_ms: 0,
+    execution_ms: 0,
+    driver_mode: "postgres.js",
+    guard_failures: 0,
+    server_cancellations: 0,
+    client_timeouts: 0,
+  };
 }
 function checkpointDatabaseOperation(): CheckpointDatabaseOperation {
   return {
@@ -49,6 +72,8 @@ export type PerformanceDiagnostics = {
   runtime_budget_reached: boolean;
   runtime_budget_phase: string | null;
   database: {
+    transaction_mode: DatabaseTransactionMode;
+    session_verifications: Operation;
     timeseries_references: DatabaseOperation;
     observations: DatabaseOperation;
     species_checkpoints: CheckpointDatabaseOperation;
@@ -76,6 +101,8 @@ export function withPerformanceDiagnostics<T>(run: () => Promise<T>): Promise<T>
     runtime_budget_reached: false,
     runtime_budget_phase: null,
     database: {
+      transaction_mode: "legacy",
+      session_verifications: operation(),
       timeseries_references: databaseOperation(),
       observations: databaseOperation(),
       species_checkpoints: checkpointDatabaseOperation(),
@@ -126,17 +153,56 @@ function add(target: Operation, elapsed: number, failed: boolean): void {
   if (failed) target.failed += 1;
 }
 
+export function setDatabaseTransactionMode(mode: DatabaseTransactionMode): void {
+  try {
+    const data = context.getStore()?.data;
+    if (data) {
+      data.database.transaction_mode = mode;
+    }
+  } catch { /* diagnostics are best effort */ }
+}
+
+export function recordSessionVerification(started: number, failed: boolean): void {
+  try {
+    const target = context.getStore()?.data.database.session_verifications;
+    if (target) {
+      add(target, performance.now() - started, failed);
+    }
+  } catch { /* diagnostics are best effort */ }
+}
+
+export type DatabaseOperationCategory =
+  | "timeseries_references"
+  | "observations"
+  | "species_checkpoints"
+  | "station_checkpoints"
+  | "latest_values";
+
 export function recordDatabaseOperation(
-  category: keyof PerformanceDiagnostics["database"], started: number,
+  category: DatabaseOperationCategory, started: number,
   queueMs: number, failed: boolean,
+  errorKind: DatabaseErrorKind = null,
+  driverMode: DatabaseDriverMode = "postgres.js",
 ): void {
   try {
     const target = context.getStore()?.data.database[category];
     if (!target) return;
     const elapsed = performance.now() - started;
+    if (target.calls === 0) {
+      target.driver_mode = driverMode;
+    } else if (target.driver_mode !== driverMode) {
+      target.driver_mode = "mixed";
+    }
     add(target, elapsed, failed);
     target.queue_ms += queueMs;
     target.execution_ms += Math.max(0, elapsed - queueMs);
+    if (failed && errorKind === "guard_failure") {
+      target.guard_failures += 1;
+    } else if (failed && errorKind === "server_cancellation") {
+      target.server_cancellations += 1;
+    } else if (failed && errorKind === "client_timeout") {
+      target.client_timeouts += 1;
+    }
   } catch { /* diagnostics are best effort */ }
 }
 
@@ -201,7 +267,16 @@ export function performanceSnapshot(counts: {
       op.total_ms = Math.round(op.total_ms);
       op.max_ms = Math.round(op.max_ms);
     };
-    for (const op of Object.values(data.database)) {
+    round(data.database.session_verifications);
+    for (
+      const op of [
+        data.database.timeseries_references,
+        data.database.observations,
+        data.database.species_checkpoints,
+        data.database.station_checkpoints,
+        data.database.latest_values,
+      ]
+    ) {
       round(op);
       op.queue_ms = Math.round(op.queue_ms);
       op.execution_ms = Math.round(op.execution_ms);
