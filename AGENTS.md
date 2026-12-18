@@ -167,3 +167,20 @@ If no implementation files changed, say so.
 ## Search
 
 Prefer `grep` for text search/file discovery; do not use `rg` unless explicitly requested.
+## Model and operational execution efficiency
+
+Follow the common authority in `system_docs/documentation_contract.md#model-and-operational-execution-efficiency`; these bullets summarise its application here.
+
+- Minimise unnecessary model inference during deterministic execution and waiting. Prefer deterministic scripts and tools for repetitive operations, evidence collection, calculations and log summaries.
+- Do not repeatedly query remote storage, databases or other services just to establish routine progress. Use persistent logs and durable completion results for long-running deterministic work wherever practical.
+- Prefer blocking waits or completion notifications. If neither is available, leave at least 30 minutes between routine AI-driven progress checks. Use shorter intervals only when needed for safety, failure investigation or timely operator intervention, and state the reason. This interval does not apply to deterministic health checks, lock heartbeats, allowance monitoring or other existing safety mechanisms.
+- Keep tool output compact and relevant. Extract summaries and changes deterministically instead of repeatedly loading complete inventories, logs or reports into model context. Do not repeat completed inspections, investigations or preparation without a specific reason. Prefer a fresh conversation with a concise handover for a distinct major work stage where practical.
+
+### Luna delegation efficiency
+
+Follow `system_docs/overnight_development/contract.md#delegation-efficiency-and-future-refinements-18-december-2026` for Luna-specific authority and refinements.
+
+- Delegate only when there is a reasonable expectation of reducing interactive model work or improving the result.
+- After launch, use the existing blocking `job_wait` mechanism, normally with a 1,800-second timeout. Do not parallel-poll while it is active. If it returns while the job is still running, inspect status once and continue the bounded wait as appropriate.
+- Preserve single-writer checkout ownership; do not duplicate delegated work. Independently review Luna's handover and investigate only specific outstanding evidence gaps.
+- Do not automatically increase reasoning effort or turn limits after an unsuccessful delegated job. Report actual delegation outcomes and measured usage when available; do not invent savings.
