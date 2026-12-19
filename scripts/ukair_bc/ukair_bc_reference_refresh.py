@@ -61,6 +61,7 @@ CATALOGUE_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 MAINTENANCE_HTML_LIMIT = 16 * 1024
 PUBLICATION_DIAGNOSTIC_LIMIT = 16 * 1024
 FLAT_FILES_PUBLICATION_DENIED = "flat_files_publication_denied"
+FLAT_FILES_NO_SITE_CSV_LINKS = "flat_files_no_site_csv_links"
 ACCESS_CHALLENGE_RE = re.compile(
     r"<form\b|<input\b|\b(?:authenticat\w*|(?:un)?authori[sz]\w*|"
     r"password|log[ _-]?in|sign[ _-]?in|sso|denied|forbidden|blocked|restricted|"
@@ -157,7 +158,7 @@ class SourceAcquisitionUnavailable(RuntimeError):
 
     def __init__(
         self, url: str, failure_class: str, attempts: int, http_status: Optional[int] = None,
-        *, site_ref: Optional[str] = None,
+        *, site_ref: Optional[str] = None, station_ref: Optional[str] = None,
     ) -> None:
         parsed = urlparse(url)
         # Keep diagnostics bounded and omit query/user information.
@@ -166,6 +167,7 @@ class SourceAcquisitionUnavailable(RuntimeError):
         self.attempts = attempts
         self.http_status = http_status
         self.site_ref = site_ref
+        self.station_ref = normalize_uka(station_ref) if station_ref else None
         detail = f"HTTP {http_status}" if http_status is not None else failure_class
         site = f" for {site_ref}" if site_ref else ""
         super().__init__(
@@ -526,11 +528,15 @@ def request_with_retry(
     catalogue_search: bool = False,
     flat_files_site_ref: Optional[str] = None,
     publication_probe_url: Optional[str] = None,
+    allow_missing_site_links: bool = False,
+    station_ref: Optional[str] = None,
 ) -> requests.Response:
     if not is_official_source_url(url):
         raise SourceFormatError("Reference acquisition requires an official HTTPS UK-AIR URL")
     endpoint = f"{UK_AIR_BASE_URL}{urlparse(url).path[:200]}"
     publication_denials = 0
+    missing_site_link_attempts = 0
+    site_ref_verified = False
     for attempt in range(1, retries + 1):
         status = None
         try:
@@ -547,8 +553,48 @@ def request_with_retry(
                 status = response.status_code
                 if maintenance_redirect:
                     failure_class = "maintenance_redirect"
-                elif flat_files_site_ref and publication_probe_url and corroborate_publication_denial(
-                    session, response, flat_files_site_ref, publication_probe_url, timeout=timeout
+                elif (
+                    flat_files_site_ref and status == 200
+                    and is_missing_site_csv_listing(response, flat_files_site_ref)
+                ):
+                    if (
+                        publication_probe_url
+                        and corroborate_annual_file_denial(
+                            session, flat_files_site_ref, publication_probe_url, timeout=timeout
+                        )
+                    ):
+                        # Preserve the accepted 10 December path: a corroborated retained
+                        # annual-file denial does not require a fresh site-info lookup.
+                        failure_class = FLAT_FILES_PUBLICATION_DENIED
+                        publication_denials += 1
+                        status = 403  # Status of the corroborating annual file.
+                    elif allow_missing_site_links and is_empty_flat_files_page(response):
+                        if not station_ref:
+                            raise SourceFormatError(
+                                "Cannot isolate missing UK-AIR site CSV links without a canonical station reference"
+                            )
+                        if not site_ref_verified:
+                            current_mapping = discover_site_ref(
+                                session, station_ref, timeout=timeout, retries=retries
+                            )
+                            if current_mapping.site_ref != flat_files_site_ref:
+                                raise SourceFormatError(
+                                    f"UK-AIR source mapping for {station_ref} does not confirm {flat_files_site_ref}"
+                                )
+                            site_ref_verified = True
+                        failure_class = FLAT_FILES_NO_SITE_CSV_LINKS
+                        missing_site_link_attempts += 1
+                    else:
+                        # Other sites' links, or an ineligible catalogue path, do not
+                        # establish this station's property coverage.
+                        response.content
+                        return response
+                elif (
+                    flat_files_site_ref and publication_probe_url and status == 403
+                    and corroborate_publication_denial(
+                        session, response, flat_files_site_ref, publication_probe_url,
+                        timeout=timeout,
+                    ) is True
                 ):
                     failure_class = FLAT_FILES_PUBLICATION_DENIED
                     publication_denials += 1
@@ -577,6 +623,11 @@ def request_with_retry(
                 "UK-AIR flat-files acquisition failed for %s (%s/%s, %s, corroborating HTTP %s)",
                 flat_files_site_ref, attempt, retries, failure_class, status,
             )
+        elif failure_class == FLAT_FILES_NO_SITE_CSV_LINKS:
+            LOG.warning(
+                "UK-AIR flat-files page exposed no site CSV links for %s (%s/%s)",
+                flat_files_site_ref, attempt, retries,
+            )
         else:
             LOG.warning(
                 "UK-AIR request failed (%s/%s, %s, HTTP %s): %s",
@@ -587,9 +638,14 @@ def request_with_retry(
                 raise RuntimeError(
                     f"Inconsistent UK-AIR flat-files publication denial evidence for {flat_files_site_ref}"
                 )
+            if missing_site_link_attempts and missing_site_link_attempts != attempt:
+                raise RuntimeError(
+                    f"Inconsistent UK-AIR missing site CSV link evidence for {flat_files_site_ref}"
+                )
             raise SourceAcquisitionUnavailable(
                 endpoint, failure_class, attempt, status,
-                site_ref=flat_files_site_ref if publication_denials else None,
+                site_ref=flat_files_site_ref,
+                station_ref=station_ref,
             )
         # No Retry-After override: remote headers cannot extend this bounded backoff.
         time.sleep(min(8.0, float(2 ** min(attempt - 1, 3))))
@@ -718,7 +774,9 @@ def discover_site_ref(
     retries: int,
 ) -> SiteRefEvidence:
     url = f"{SITE_INFO_URL}?uka_id={uk_air_ref}"
-    response = request_with_retry(session, url, timeout=timeout, retries=retries)
+    response = request_with_retry(
+        session, url, timeout=timeout, retries=retries, station_ref=uk_air_ref
+    )
     text = response.text
     if uk_air_ref.lower() not in text.lower():
         raise SourceFormatError(
@@ -742,13 +800,10 @@ def discover_site_ref(
 def parse_property_support_html(
     html_text: str, site_ref: str
 ) -> Tuple[frozenset[str], Dict[str, Tuple[str, ...]]]:
-    parser = LinkParser()
-    parser.feed(html_text)
     site_files: Set[str] = set()
     prefix = f"{site_ref.upper()}_"
-    for href, _text in parser.links:
-        filename = unquote(Path(urlparse(href).path).name)
-        if filename.upper().startswith(prefix) and filename.lower().endswith(".csv"):
+    for filename in flat_file_csv_link_names(html_text):
+        if filename.upper().startswith(prefix):
             site_files.add(filename)
     if not site_files:
         raise MissingSiteCsvLinks(
@@ -772,6 +827,16 @@ def parse_property_support_html(
             supported.add(property_code)
             supporting_files[property_code] = tuple(matches)
     return frozenset(supported), supporting_files
+
+
+def flat_file_csv_link_names(html_text: str) -> List[str]:
+    parser = LinkParser()
+    parser.feed(html_text)
+    return [
+        filename
+        for href, _text in parser.links
+        if (filename := unquote(Path(urlparse(href).path).name)).lower().endswith(".csv")
+    ]
 
 
 def request_direct_source(
@@ -862,6 +927,40 @@ def ordinary_publication_denial(response: requests.Response) -> bool:
     )
 
 
+def is_empty_flat_files_page(response: requests.Response) -> bool:
+    if (
+        response.status_code != 200
+        or publication_media_type(response) not in ("text/html", "application/xhtml+xml")
+    ):
+        return False
+    text = response.text
+    visible = publication_html_body(text)
+    return bool(
+        visible
+        and not publication_has_challenge(response, text, visible)
+        and not flat_file_csv_link_names(text)
+    )
+
+
+def is_missing_site_csv_listing(response: requests.Response, site_ref: str) -> bool:
+    if (
+        response.status_code != 200
+        or publication_media_type(response) not in ("text/html", "application/xhtml+xml")
+    ):
+        return False
+    text = response.text
+    visible = publication_html_body(text)
+    prefix = f"{site_ref.upper()}_"
+    return bool(
+        visible
+        and not publication_has_challenge(response, text, visible)
+        and not any(
+            filename.upper().startswith(prefix)
+            for filename in flat_file_csv_link_names(text)
+        )
+    )
+
+
 def corroborate_publication_denial(
     session: requests.Session,
     page: requests.Response,
@@ -870,23 +969,19 @@ def corroborate_publication_denial(
     *,
     timeout: int,
 ) -> bool:
-    if page.status_code == 200:
-        text = page.text
-        try:
-            parse_property_support_html(text, site_ref)
-        except MissingSiteCsvLinks:
-            visible = publication_html_body(text)
-            if (
-                publication_media_type(page) not in ("text/html", "application/xhtml+xml")
-                or not visible
-                or publication_has_challenge(page, text, visible)
-            ):
-                return False
-        else:
-            return False
-    elif not ordinary_publication_denial(page):
+    if not ordinary_publication_denial(page):
         return False
 
+    return corroborate_annual_file_denial(session, site_ref, probe_url, timeout=timeout)
+
+
+def corroborate_annual_file_denial(
+    session: requests.Session,
+    site_ref: str,
+    probe_url: str,
+    *,
+    timeout: int,
+) -> bool:
     try:
         with request_direct_source(session, probe_url, timeout=timeout) as probe:
             return ordinary_publication_denial(probe)
@@ -900,15 +995,19 @@ def corroborate_publication_denial(
 def discover_property_support(
     session: requests.Session,
     site_ref: str,
+    station_ref: str,
     *,
     timeout: int,
     retries: int,
     publication_probe_url: Optional[str] = None,
+    allow_missing_site_links: bool = False,
 ) -> Tuple[frozenset[str], Dict[str, Tuple[str, ...]]]:
     url = f"{FLAT_FILES_URL}?site_id={site_ref}"
     response = request_with_retry(
         session, url, timeout=timeout, retries=retries,
         flat_files_site_ref=site_ref, publication_probe_url=publication_probe_url,
+        allow_missing_site_links=allow_missing_site_links,
+        station_ref=station_ref,
     )
     return parse_property_support_html(response.text, site_ref)
 
@@ -1246,6 +1345,8 @@ def plan_source_evidence(
     allow_publication_probe: bool = False,
 ) -> Tuple[List[PlannedStation], Dict[str, int]]:
     planned: List[PlannedStation] = []
+    pending_missing_site_links: Optional[SourceAcquisitionUnavailable] = None
+    usable_flat_files_pages = 0
     counts = {"existing_site_ref_reused": 0, "site_ref_newly_discovered": 0, "unresolved_site_ref": 0}
     for index, station in enumerate(relevant, start=1):
         LOG.info("Resolving Black Carbon source evidence %s/%s: %s", index, len(relevant), station.uk_air_ref)
@@ -1271,12 +1372,31 @@ def plan_source_evidence(
             publication_probe_url = None
             if allow_publication_probe:
                 publication_probe_url = retained_annual_file_url(station, site_ref.site_ref, bridge)
-            supported, supporting_files = discover_property_support(
-                session, site_ref.site_ref, timeout=timeout, retries=retries,
-                publication_probe_url=publication_probe_url,
-            )
+            try:
+                supported, supporting_files = discover_property_support(
+                    session, site_ref.site_ref, station.uk_air_ref,
+                    timeout=timeout, retries=retries,
+                    publication_probe_url=publication_probe_url,
+                    allow_missing_site_links=allow_publication_probe,
+                )
+            except SourceAcquisitionUnavailable as exc:
+                if exc.failure_class != FLAT_FILES_NO_SITE_CSV_LINKS:
+                    raise
+                if usable_flat_files_pages:
+                    raise
+                if pending_missing_site_links is None:
+                    pending_missing_site_links = exc
+                continue
+            usable_flat_files_pages += 1
         planned.append(
             PlannedStation(station, site_ref, supported, supporting_files)
+        )
+        if pending_missing_site_links is not None and usable_flat_files_pages:
+            raise pending_missing_site_links
+    if pending_missing_site_links is not None:
+        raise SourceFormatError(
+            "No UK-AIR Black Carbon flat-files page in the current catalogue exposed CSV links; "
+            "the source format or publication state could not be isolated"
         )
     return planned, counts
 
@@ -1491,7 +1611,8 @@ def run_refresh(args: argparse.Namespace) -> Dict[str, Any]:
         schemas = SupabaseSchemas.from_client(create_supabase_client())
         verify_retained_reference_state(schemas)
         raise RetainedReferenceSourceUnavailable(
-            exc.source_url, exc.failure_class, exc.attempts, exc.http_status
+            exc.source_url, exc.failure_class, exc.attempts, exc.http_status,
+            site_ref=exc.site_ref, station_ref=exc.station_ref,
         ) from exc
     relevant = sorted((station for station in catalogue if station.relevant), key=lambda item: item.uk_air_ref)
     if not relevant:
@@ -1518,7 +1639,8 @@ def run_refresh(args: argparse.Namespace) -> Dict[str, Any]:
     except SourceAcquisitionUnavailable as exc:
         verify_retained_reference_state(schemas, relevant)
         raise RetainedReferenceSourceUnavailable(
-            exc.source_url, exc.failure_class, exc.attempts, exc.http_status, site_ref=exc.site_ref
+            exc.source_url, exc.failure_class, exc.attempts, exc.http_status,
+            site_ref=exc.site_ref, station_ref=exc.station_ref,
         ) from exc
     metadata = resolve_metadata(schemas)
     connector_id = int(metadata["connector"]["id"])
@@ -1734,11 +1856,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "attempts": exc.attempts,
             **({"http_status": exc.http_status} if exc.http_status is not None else {}),
             **({"site_ref": exc.site_ref} if exc.site_ref is not None else {}),
+            **({"station_ref": exc.station_ref} if exc.station_ref is not None else {}),
             "reference_state_retained": True,
         })
         if os.getenv("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
                 handle.write(f"failure_class={exc.failure_class}\n")
+                if exc.site_ref is not None:
+                    handle.write(f"site_ref={exc.site_ref}\n")
+                if exc.station_ref is not None:
+                    handle.write(f"station_ref={exc.station_ref}\n")
         return UPSTREAM_UNAVAILABLE_EXIT_CODE
     except Exception as exc:
         LOG.error("UK-AIR Black Carbon reference refresh failed: %s", exc)

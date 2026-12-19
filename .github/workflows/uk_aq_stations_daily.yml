@@ -965,6 +965,8 @@ jobs:
           REFRESH_UKAIR_BC_EXIT_CODE: ${{ steps.refresh_ukair_bc_reference.outputs.exit_code }}
           REFRESH_UKAIR_BC_UPSTREAM_UNAVAILABLE: ${{ steps.refresh_ukair_bc_reference.outputs.upstream_unavailable }}
           REFRESH_UKAIR_BC_FAILURE_CLASS: ${{ steps.refresh_ukair_bc_reference.outputs.failure_class }}
+          REFRESH_UKAIR_BC_STATION_REF: ${{ steps.refresh_ukair_bc_reference.outputs.station_ref }}
+          REFRESH_UKAIR_BC_SITE_REF: ${{ steps.refresh_ukair_bc_reference.outputs.site_ref }}
           REFRESH_WAQN_OUTCOME: ${{ steps.refresh_waqn_reference.outcome }}
           REFRESH_WAQN_EXIT_CODE: ${{ steps.refresh_waqn_reference.outputs.exit_code }}
           REFRESH_WAQN_ISOLATED_SOURCE_FAILURE: ${{ steps.refresh_waqn_reference.outputs.isolated_source_failure }}
@@ -1026,18 +1028,26 @@ jobs:
               && process.env.REFRESH_UKAIR_BC_EXIT_CODE === "75"
               && process.env.REFRESH_UKAIR_BC_UPSTREAM_UNAVAILABLE === "true") {
             const failureClass = process.env.REFRESH_UKAIR_BC_FAILURE_CLASS;
+            const stationRef = process.env.REFRESH_UKAIR_BC_STATION_REF;
+            const siteRef = process.env.REFRESH_UKAIR_BC_SITE_REF;
             const allowedClasses = new Set([
               "upstream_timeout", "upstream_connection", "http_408", "http_429", "http_5xx",
-              "maintenance_redirect", "flat_files_publication_denied",
+              "maintenance_redirect", "flat_files_publication_denied", "flat_files_no_site_csv_links",
             ]);
             warnings.push({
               code: "uk_air_bc_reference_refresh_failed",
-              reason: "UK-AIR Black Carbon reference refresh was temporarily unavailable; existing safe reference data were retained.",
+              reason: failureClass === "flat_files_no_site_csv_links" && siteRef
+                ? `UK-AIR Black Carbon flat-files page for ${siteRef} exposed no site CSV links; existing safe reference data were retained.`
+                : "UK-AIR Black Carbon reference refresh was temporarily unavailable; existing safe reference data were retained.",
               connector_code: "ukair_bc",
               stages: ["refresh_ukair_bc_reference"],
               ...(allowedClasses.has(failureClass) ? { failure_class: failureClass } : {}),
+              ...(stationRef ? { station_ref: stationRef } : {}),
+              ...(siteRef ? { site_ref: siteRef } : {}),
             });
-            console.warn("UK-AIR Black Carbon reference refresh warning recorded.");
+            console.warn(
+              `UK-AIR Black Carbon reference refresh warning recorded${siteRef ? ` for ${siteRef}` : ""}.`
+            );
           }
           const officialClasses = new Set([
             "upstream_timeout", "upstream_connection", "http_408", "http_429", "http_500",
