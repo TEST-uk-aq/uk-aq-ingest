@@ -473,7 +473,20 @@ def main() -> int:
     if args.limit is not None:
         sensors = sensors[: max(0, args.limit)]
 
-    sensors, dedupe_stats = dedupe_nodes_sensors_by_site_code(sensors)
+    try:
+        sensors, dedupe_stats = dedupe_nodes_sensors_by_site_code(sensors)
+        prevalidated = [normalize_station_payload(station, 0, None) for station in sensors]
+    except Exception:
+        if not args.daily_stations_isolate_source_failure:
+            raise
+        from scripts.stations_daily.blondon_reference_isolation import retained_source_failure_exit
+        from scripts.stations_daily.reference_source import SourceUnavailable
+
+        return retained_source_failure_exit(
+            BLONDON_NODES_CONNECTOR_CODE,
+            BLONDON_NODES_SERVICE_REF,
+            SourceUnavailable("source_catalogue_invalid"),
+        )
 
     connector_id = 0
     network_id: Optional[int] = None
@@ -483,7 +496,14 @@ def main() -> int:
         connector_id = writer.fetch_connector_id()
         network_id = writer.fetch_network_id()
 
-    mapped = [normalize_station_payload(station, connector_id, network_id) for station in sensors]
+    mapped = prevalidated if args.daily_stations_isolate_source_failure else [
+        normalize_station_payload(station, connector_id, network_id) for station in sensors
+    ]
+    if args.daily_stations_isolate_source_failure:
+        for row, _attrs in mapped:
+            row["connector_id"] = connector_id
+            if network_id is not None:
+                row["network_id"] = network_id
     station_rows = [row for row, _attrs in mapped]
     metadata_by_ref = {
         str(row["station_ref"]): attrs

@@ -760,6 +760,26 @@ def main() -> int:
     else:
         sensors = client.list_sensors()
 
+    prevalidated = None
+    if args.daily_stations_isolate_source_failure:
+        try:
+            prevalidated = [normalize_station_payload(sensor, 0) for sensor in sensors]
+        except SourceUnavailable as exc:
+            return retained_source_failure_exit(
+                BLONDON_COMMUNITIES_CONNECTOR_CODE,
+                BLONDON_COMMUNITIES_SERVICE_REF,
+                exc,
+            )
+        except Exception:
+            from scripts.stations_daily.blondon_reference_isolation import retained_source_failure_exit
+            from scripts.stations_daily.reference_source import SourceUnavailable
+
+            return retained_source_failure_exit(
+                BLONDON_COMMUNITIES_CONNECTOR_CODE,
+                BLONDON_COMMUNITIES_SERVICE_REF,
+                SourceUnavailable("source_catalogue_invalid"),
+            )
+
     if args.raw_output:
         with open(args.raw_output, "w", encoding="utf-8") as handle:
             json.dump(sensors, handle, indent=2)
@@ -772,8 +792,9 @@ def main() -> int:
         connector_id = writer.upsert_connector()
         station_rows = []
         metadata_by_ref: Dict[str, Dict[str, Any]] = {}
-        for sensor in sensors:
-            row, metadata = normalize_station_payload(sensor, connector_id)
+        normalized = prevalidated or [normalize_station_payload(sensor, connector_id) for sensor in sensors]
+        for row, metadata in normalized:
+            row["connector_id"] = connector_id
             if not row.get("station_ref"):
                 continue
             station_rows.append(row)

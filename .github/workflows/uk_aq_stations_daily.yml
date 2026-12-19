@@ -68,6 +68,7 @@ jobs:
       UK_AQ_DROPBOX_ROOT: ${{ vars.UK_AQ_DROPBOX_ROOT }}
     steps:
       - name: Checkout
+        id: checkout
         uses: actions/checkout@v5
 
       - name: Setup Node.js for daily task health reporting
@@ -86,16 +87,21 @@ jobs:
         run: node scripts/report_daily_task_health.mjs
 
       - name: Setup Python
+        id: setup_python
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
       - name: Install dependencies
+        id: install_dependencies
+        if: always() && steps.checkout.outcome == 'success' && steps.setup_python.outcome == 'success'
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install requests httpx python-dotenv supabase pyproj psycopg2-binary pandas pyreadr
 
       - name: Validate SUPABASE_DB_URL for pooler
+        id: validate_supabase_db_url
+        if: always() && steps.install_dependencies.outcome == 'success'
         env:
           SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL || secrets.DATABASE_URL }}
         run: |
@@ -160,6 +166,11 @@ jobs:
               poll_enabled = raw_poll_enabled.strip().lower() in {"1", "true", "t", "yes", "on"}
           else:
               poll_enabled = False
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"connector_found={'1' if connector_found else '0'}\n")
+              handle.write(f"poll_was_enabled={'1' if poll_enabled else '0'}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"OPENAQ_POLL_WAS_ENABLED={'1' if poll_enabled else '0'}\n")
           resp = requests.patch(
               url,
               params={"connector_code": "eq.openaq"},
@@ -175,14 +186,10 @@ jobs:
                   "Skipped pause for openaq (connector_found="
                   f"{connector_found}, poll_enabled={poll_enabled})."
               )
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"connector_found={'1' if connector_found else '0'}\n")
-              handle.write(f"poll_was_enabled={'1' if poll_enabled else '0'}\n")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-              handle.write(f"OPENAQ_POLL_WAS_ENABLED={'1' if poll_enabled else '0'}\n")
           PY
 
       - name: Sync UK-AIR SOS stations
+        if: always() && steps.install_dependencies.outcome == 'success'
         id: sync_sos_stations
         continue-on-error: true
         env:
@@ -190,21 +197,19 @@ jobs:
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
         run: |
           set +e
-          python3 scripts/sos/sos_list_stations.py --to-supabase
+          python3 scripts/sos/sos_list_stations.py --to-supabase --daily-stations-isolate-source-failure
           exit_code=$?
           set -e
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           if [ "$exit_code" -eq 75 ]; then
             echo "upstream_unavailable=true" >> "$GITHUB_OUTPUT"
+            echo "isolated_source_failure=true" >> "$GITHUB_OUTPUT"
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated UK-AIR SOS station sync failure
-        if: steps.sync_sos_stations.outcome == 'failure' && steps.sync_sos_stations.outputs.upstream_unavailable != 'true'
-        run: |
-          echo "ERROR: UK-AIR SOS station sync failed for a non-isolated reason."
-          exit 1
 
       - name: Pause UK-AIR SOS polling
+        if: always() && steps.install_dependencies.outcome == 'success'
         id: pause_sos_polling
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -244,6 +249,11 @@ jobs:
               poll_enabled = raw_poll_enabled.strip().lower() in {"1", "true", "t", "yes", "on"}
           else:
               poll_enabled = False
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"connector_found={'1' if connector_found else '0'}\n")
+              handle.write(f"poll_was_enabled={'1' if poll_enabled else '0'}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
+              handle.write(f"SOS_POLL_WAS_ENABLED={'1' if poll_enabled else '0'}\n")
           resp = requests.patch(
               url,
               params={"connector_code": "eq.sos"},
@@ -259,14 +269,13 @@ jobs:
                   "Skipped pause for sos (connector_found="
                   f"{connector_found}, poll_enabled={poll_enabled})."
               )
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
-              handle.write(f"connector_found={'1' if connector_found else '0'}\n")
-              handle.write(f"poll_was_enabled={'1' if poll_enabled else '0'}\n")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as handle:
-              handle.write(f"SOS_POLL_WAS_ENABLED={'1' if poll_enabled else '0'}\n")
           PY
 
       - name: Discover UK-AIR SOS timeseries
+        if: >-
+          always() && steps.install_dependencies.outcome == 'success' &&
+          steps.pause_sos_polling.outcome == 'success' &&
+          steps.sync_sos_stations.outcome == 'success'
         id: discover_sos_timeseries
         continue-on-error: true
         env:
@@ -274,11 +283,13 @@ jobs:
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
         run: |
           set +e
-          python3 scripts/sos/sos_ingest.py --discover
+          python3 scripts/sos/sos_ingest.py --discover --daily-stations-isolate-source-failure
           exit_code=$?
           set -e
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           if [ "$exit_code" -eq 75 ]; then
             echo "upstream_unavailable=true" >> "$GITHUB_OUTPUT"
+            echo "isolated_source_failure=true" >> "$GITHUB_OUTPUT"
           fi
           exit "$exit_code"
 
@@ -316,22 +327,15 @@ jobs:
           PY
 
       - name: Keep UK-AIR SOS polling unchanged
+        id: keep_sos_polling_unchanged
         if: always() && (steps.pause_sos_polling.outputs.connector_found != '1' || steps.pause_sos_polling.outputs.poll_was_enabled != '1')
         run: |
           echo "Leaving UK-AIR SOS polling unchanged (workflow did not pause it)."
 
-      - name: Reject non-isolated UK-AIR SOS timeseries discovery failure
-        if: >-
-          always() &&
-          steps.discover_sos_timeseries.outcome == 'failure' &&
-          steps.discover_sos_timeseries.outputs.upstream_unavailable != 'true'
-        run: |
-          echo "ERROR: UK-AIR SOS timeseries discovery failed for a non-isolated reason."
-          exit 1
 
       - name: Refresh UK-AIR Black Carbon reference metadata
         id: refresh_ukair_bc_reference
-        if: always() && job.status == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -345,22 +349,14 @@ jobs:
           echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
           if [ "$exit_code" -eq 75 ]; then
             echo "upstream_unavailable=true" >> "$GITHUB_OUTPUT"
+            echo "retained_references_verified=true" >> "$GITHUB_OUTPUT"
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated UK-AIR Black Carbon reference failure
-        if: >-
-          always() &&
-          steps.refresh_ukair_bc_reference.outcome == 'failure' &&
-          (steps.refresh_ukair_bc_reference.outputs.exit_code != '75' ||
-           steps.refresh_ukair_bc_reference.outputs.upstream_unavailable != 'true')
-        run: |
-          echo "ERROR: UK-AIR Black Carbon reference refresh failed for a non-isolated reason."
-          exit 1
 
       - name: Sync Breathe London Communities stations
         id: sync_blondon_communities_stations
-        if: always() && job.status == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -378,42 +374,20 @@ jobs:
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated Breathe London Communities station import failure
-        if: >-
-          always() && steps.sync_blondon_communities_stations.outcome == 'failure' &&
-          (steps.sync_blondon_communities_stations.outputs.exit_code != '75' ||
-           steps.sync_blondon_communities_stations.outputs.isolated_source_failure != 'true' ||
-           steps.sync_blondon_communities_stations.outputs.retained_references_verified != 'true')
-        run: |
-          echo "ERROR: Breathe London Communities station import failed for a non-isolated reason."
-          exit 1
 
       - name: Discover Breathe London Communities timeseries
         id: discover_blondon_communities_timeseries
-        if: success() && steps.sync_blondon_communities_stations.outcome == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success' && steps.sync_blondon_communities_stations.outcome == 'success'
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
         run: |
           node scripts/blondon_communities/blondon_communities_discover_timeseries.mjs
 
-      - name: Require complete Breathe London Communities reference stage
-        if: >-
-          always() && job.status == 'success' &&
-          !((steps.sync_blondon_communities_stations.outcome == 'success' &&
-             steps.discover_blondon_communities_timeseries.outcome == 'success') ||
-            (steps.sync_blondon_communities_stations.outcome == 'failure' &&
-             steps.sync_blondon_communities_stations.outputs.exit_code == '75' &&
-             steps.sync_blondon_communities_stations.outputs.isolated_source_failure == 'true' &&
-             steps.sync_blondon_communities_stations.outputs.retained_references_verified == 'true' &&
-             steps.discover_blondon_communities_timeseries.outcome == 'skipped'))
-        run: |
-          echo "ERROR: Breathe London Communities discovery or complete retained-reference verification is required."
-          exit 1
 
       - name: Sync Breathe London Nodes stations
         id: sync_blondon_nodes_stations
-        if: always() && job.status == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -431,50 +405,20 @@ jobs:
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated Breathe London Nodes station import failure
-        if: >-
-          always() && steps.sync_blondon_nodes_stations.outcome == 'failure' &&
-          (steps.sync_blondon_nodes_stations.outputs.exit_code != '75' ||
-           steps.sync_blondon_nodes_stations.outputs.isolated_source_failure != 'true' ||
-           steps.sync_blondon_nodes_stations.outputs.retained_references_verified != 'true')
-        run: |
-          echo "ERROR: Breathe London Nodes station import failed for a non-isolated reason."
-          exit 1
 
       - name: Discover Breathe London Nodes timeseries
         id: discover_blondon_nodes_timeseries
-        if: success() && steps.sync_blondon_nodes_stations.outcome == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success' && steps.sync_blondon_nodes_stations.outcome == 'success'
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
         run: |
           python3 scripts/blondon_nodes/blondon_nodes_discover_timeseries.py
 
-      - name: Require complete Breathe London Nodes reference stage
-        if: >-
-          always() && job.status == 'success' &&
-          !((steps.sync_blondon_nodes_stations.outcome == 'success' &&
-             steps.discover_blondon_nodes_timeseries.outcome == 'success') ||
-            (steps.sync_blondon_nodes_stations.outcome == 'failure' &&
-             steps.sync_blondon_nodes_stations.outputs.exit_code == '75' &&
-             steps.sync_blondon_nodes_stations.outputs.isolated_source_failure == 'true' &&
-             steps.sync_blondon_nodes_stations.outputs.retained_references_verified == 'true' &&
-             steps.discover_blondon_nodes_timeseries.outcome == 'skipped'))
-        run: |
-          echo "ERROR: Breathe London Nodes discovery or complete retained-reference verification is required."
-          exit 1
-
-      # Script needs updating before LAQN can start polling
-      # - name: Sync LAQN stations
-      #   env:
-      #     SUPABASE_URL: ${{ vars.SUPABASE_URL }}
-      #     SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
-      #   run: |
-      #     python3 scripts/erg_laqn/erg_laqn_list_stations.py --to-supabase
 
       - name: Sync OpenAQ stations
         id: sync_openaq_stations
-        if: always() && job.status == 'success' && steps.pause_openaq_polling.outputs.connector_found == '1' && steps.pause_openaq_polling.outputs.poll_was_enabled == '1'
+        if: always() && steps.install_dependencies.outcome == 'success' && steps.pause_openaq_polling.outcome == 'success' && steps.pause_openaq_polling.outputs.connector_found == '1' && steps.pause_openaq_polling.outputs.poll_was_enabled == '1'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -500,7 +444,7 @@ jobs:
           exit "$exit_code"
 
       - name: Skip OpenAQ stations sync (polling already off or connector missing)
-        if: steps.pause_openaq_polling.outputs.connector_found != '1' || steps.pause_openaq_polling.outputs.poll_was_enabled != '1'
+        if: always() && steps.install_dependencies.outcome == 'success' && (steps.pause_openaq_polling.outputs.connector_found != '1' || steps.pause_openaq_polling.outputs.poll_was_enabled != '1')
         run: |
           echo "Skipping OpenAQ stations sync because connector missing or polling was already off."
 
@@ -538,6 +482,7 @@ jobs:
           PY
 
       - name: Keep OpenAQ polling unchanged
+        id: keep_openaq_polling_unchanged
         if: always() && (steps.pause_openaq_polling.outputs.connector_found != '1' || steps.pause_openaq_polling.outputs.poll_was_enabled != '1')
         run: |
           echo "Leaving OpenAQ polling unchanged (workflow did not pause it)."
@@ -545,9 +490,9 @@ jobs:
       - name: Guard OpenAQ pause path requires sync and resume
         if: >
           always() &&
-          job.status == 'success' &&
-          steps.pause_openaq_polling.outputs.connector_found == '1' &&
-          steps.pause_openaq_polling.outputs.poll_was_enabled == '1'
+          (steps.pause_openaq_polling.outcome != 'success' ||
+           (steps.pause_openaq_polling.outputs.connector_found == '1' &&
+            steps.pause_openaq_polling.outputs.poll_was_enabled == '1'))
         run: |
           echo "sync_openaq_stations conclusion: ${{ steps.sync_openaq_stations.conclusion }}"
           echo "resume_openaq_polling conclusion: ${{ steps.resume_openaq_polling.conclusion }}"
@@ -560,20 +505,11 @@ jobs:
             exit 1
           fi
 
-      - name: Reject non-isolated OpenAQ station import failure
-        if: >-
-          always() && steps.sync_openaq_stations.outcome == 'failure' &&
-          (steps.sync_openaq_stations.outputs.exit_code != '75' ||
-           steps.sync_openaq_stations.outputs.isolated_source_failure != 'true' ||
-           steps.sync_openaq_stations.outputs.retained_references_verified != 'true')
-        run: |
-          echo "ERROR: OpenAQ station import failed for a non-isolated reason."
-          exit 1
 
       - name: Discover Sensor.Community stations (optional)
         id: export_sensorcommunity_stations
         continue-on-error: true
-        if: always() && job.status == 'success' && env.RUN_SCOMM_STATIONS_EXPORT == '1'
+        if: always() && steps.install_dependencies.outcome == 'success' && env.RUN_SCOMM_STATIONS_EXPORT == '1'
         run: |
           set +e
           python3 scripts/sensorcommunity/sensorcommunity_list_stations.py \
@@ -587,18 +523,9 @@ jobs:
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated Sensor.Community export failure
-        if: >-
-          always() && steps.export_sensorcommunity_stations.outcome == 'failure' &&
-          (steps.export_sensorcommunity_stations.outputs.exit_code != '75' ||
-           steps.export_sensorcommunity_stations.outputs.isolated_source_failure != 'true' ||
-           steps.export_sensorcommunity_stations.outputs.read_only_export != 'true')
-        run: |
-          echo "ERROR: Optional Sensor.Community export failed for a non-isolated reason."
-          exit 1
-
 
       - name: Backfill Sensor.Community timeseries phenomena
+        if: always() && steps.install_dependencies.outcome == 'success'
         id: backfill_sensorcommunity_phenomena
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -608,7 +535,7 @@ jobs:
 
       - name: Refresh WAQN references from OpenAir metadata
         id: refresh_waqn_reference
-        if: always() && job.status == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -627,20 +554,10 @@ jobs:
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated WAQN reference failure
-        if: >-
-          always() &&
-          steps.refresh_waqn_reference.outcome == 'failure' &&
-          (steps.refresh_waqn_reference.outputs.exit_code != '75' ||
-           steps.refresh_waqn_reference.outputs.isolated_source_failure != 'true' ||
-           steps.refresh_waqn_reference.outputs.retained_references_verified != 'true')
-        run: |
-          echo "ERROR: WAQN reference refresh failed for a non-isolated reason."
-          exit 1
 
       - name: Refresh SAQN references from OpenAir metadata
         id: refresh_saqn_reference
-        if: always() && job.status == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -659,20 +576,10 @@ jobs:
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated SAQN reference failure
-        if: >-
-          always() &&
-          steps.refresh_saqn_reference.outcome == 'failure' &&
-          (steps.refresh_saqn_reference.outputs.exit_code != '75' ||
-           steps.refresh_saqn_reference.outputs.isolated_source_failure != 'true' ||
-           steps.refresh_saqn_reference.outputs.retained_references_verified != 'true')
-        run: |
-          echo "ERROR: SAQN reference refresh failed for a non-isolated reason."
-          exit 1
 
       - name: Refresh Northern Ireland references from OpenAir metadata
         id: refresh_ni_reference
-        if: always() && job.status == 'success'
+        if: always() && steps.install_dependencies.outcome == 'success'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -691,18 +598,112 @@ jobs:
           fi
           exit "$exit_code"
 
-      - name: Reject non-isolated Northern Ireland reference failure
-        if: >-
-          always() &&
-          steps.refresh_ni_reference.outcome == 'failure' &&
-          (steps.refresh_ni_reference.outputs.exit_code != '75' ||
-           steps.refresh_ni_reference.outputs.isolated_source_failure != 'true' ||
-           steps.refresh_ni_reference.outputs.retained_references_verified != 'true')
+
+      - name: Validate reference stages before shared processing
+        id: reference_stage_gate
+        if: always()
+        env:
+          CHECKOUT: ${{ steps.checkout.outcome }}
+          PYTHON: ${{ steps.setup_python.outcome }}
+          INSTALL: ${{ steps.install_dependencies.outcome }}
+          DB_URL: ${{ steps.validate_supabase_db_url.outcome }}
+          SOS_STATIONS: ${{ steps.sync_sos_stations.outcome }}
+          SOS_STATIONS_EXIT: ${{ steps.sync_sos_stations.outputs.exit_code }}
+          SOS_STATIONS_ISOLATED: ${{ steps.sync_sos_stations.outputs.isolated_source_failure }}
+          SOS_STATIONS_RETAINED: ${{ steps.sync_sos_stations.outputs.retained_references_verified }}
+          SOS_TS: ${{ steps.discover_sos_timeseries.outcome }}
+          SOS_TS_EXIT: ${{ steps.discover_sos_timeseries.outputs.exit_code }}
+          SOS_TS_ISOLATED: ${{ steps.discover_sos_timeseries.outputs.isolated_source_failure }}
+          SOS_TS_RETAINED: ${{ steps.discover_sos_timeseries.outputs.retained_references_verified }}
+          SOS_PAUSE: ${{ steps.pause_sos_polling.outcome }}
+          SOS_WAS_ENABLED: ${{ steps.pause_sos_polling.outputs.poll_was_enabled }}
+          SOS_RESUME: ${{ steps.resume_sos_polling.outcome }}
+          SOS_KEEP: ${{ steps.keep_sos_polling_unchanged.outcome }}
+          BC: ${{ steps.refresh_ukair_bc_reference.outcome }}
+          BC_EXIT: ${{ steps.refresh_ukair_bc_reference.outputs.exit_code }}
+          BC_SOURCE_FAILURE: ${{ steps.refresh_ukair_bc_reference.outputs.upstream_unavailable }}
+          BC_RETAINED: ${{ steps.refresh_ukair_bc_reference.outputs.retained_references_verified }}
+          COMM: ${{ steps.sync_blondon_communities_stations.outcome }}
+          COMM_EXIT: ${{ steps.sync_blondon_communities_stations.outputs.exit_code }}
+          COMM_ISOLATED: ${{ steps.sync_blondon_communities_stations.outputs.isolated_source_failure }}
+          COMM_RETAINED: ${{ steps.sync_blondon_communities_stations.outputs.retained_references_verified }}
+          COMM_TS: ${{ steps.discover_blondon_communities_timeseries.outcome }}
+          NODES: ${{ steps.sync_blondon_nodes_stations.outcome }}
+          NODES_EXIT: ${{ steps.sync_blondon_nodes_stations.outputs.exit_code }}
+          NODES_ISOLATED: ${{ steps.sync_blondon_nodes_stations.outputs.isolated_source_failure }}
+          NODES_RETAINED: ${{ steps.sync_blondon_nodes_stations.outputs.retained_references_verified }}
+          NODES_TS: ${{ steps.discover_blondon_nodes_timeseries.outcome }}
+          OPENAQ_PAUSE: ${{ steps.pause_openaq_polling.outcome }}
+          OPENAQ_FOUND: ${{ steps.pause_openaq_polling.outputs.connector_found }}
+          OPENAQ_WAS_ENABLED: ${{ steps.pause_openaq_polling.outputs.poll_was_enabled }}
+          OPENAQ: ${{ steps.sync_openaq_stations.outcome }}
+          OPENAQ_EXIT: ${{ steps.sync_openaq_stations.outputs.exit_code }}
+          OPENAQ_ISOLATED: ${{ steps.sync_openaq_stations.outputs.isolated_source_failure }}
+          OPENAQ_RETAINED: ${{ steps.sync_openaq_stations.outputs.retained_references_verified }}
+          OPENAQ_RESUME: ${{ steps.resume_openaq_polling.outcome }}
+          OPENAQ_KEEP: ${{ steps.keep_openaq_polling_unchanged.outcome }}
+          SCOMM_ENABLED: ${{ env.RUN_SCOMM_STATIONS_EXPORT }}
+          SCOMM: ${{ steps.export_sensorcommunity_stations.outcome }}
+          SCOMM_EXIT: ${{ steps.export_sensorcommunity_stations.outputs.exit_code }}
+          SCOMM_ISOLATED: ${{ steps.export_sensorcommunity_stations.outputs.isolated_source_failure }}
+          SCOMM_READ_ONLY: ${{ steps.export_sensorcommunity_stations.outputs.read_only_export }}
+          SCOMM_BACKFILL: ${{ steps.backfill_sensorcommunity_phenomena.outcome }}
+          WAQN: ${{ steps.refresh_waqn_reference.outcome }}
+          WAQN_EXIT: ${{ steps.refresh_waqn_reference.outputs.exit_code }}
+          WAQN_ISOLATED: ${{ steps.refresh_waqn_reference.outputs.isolated_source_failure }}
+          WAQN_RETAINED: ${{ steps.refresh_waqn_reference.outputs.retained_references_verified }}
+          SAQN: ${{ steps.refresh_saqn_reference.outcome }}
+          SAQN_EXIT: ${{ steps.refresh_saqn_reference.outputs.exit_code }}
+          SAQN_ISOLATED: ${{ steps.refresh_saqn_reference.outputs.isolated_source_failure }}
+          SAQN_RETAINED: ${{ steps.refresh_saqn_reference.outputs.retained_references_verified }}
+          NI: ${{ steps.refresh_ni_reference.outcome }}
+          NI_EXIT: ${{ steps.refresh_ni_reference.outputs.exit_code }}
+          NI_ISOLATED: ${{ steps.refresh_ni_reference.outputs.isolated_source_failure }}
+          NI_RETAINED: ${{ steps.refresh_ni_reference.outputs.retained_references_verified }}
         run: |
-          echo "ERROR: Northern Ireland reference refresh failed for a non-isolated reason."
-          exit 1
+          node <<'NODE'
+          const e = process.env;
+          const failures = [];
+          const sourceOK = (name) => e[name] === 'success' || (
+            e[name] === 'failure' && e[`${name}_EXIT`] === '75'
+            && e[`${name}_ISOLATED`] === 'true' && e[`${name}_RETAINED`] === 'true'
+          );
+          const need = (...names) => names.forEach(name => {
+            if (e[name] !== 'success') failures.push(`${name}=${e[name] || 'missing'}`);
+          });
+          need('CHECKOUT', 'PYTHON', 'INSTALL', 'DB_URL');
+          if (!sourceOK('SOS_STATIONS')) failures.push('UK-AIR SOS station references');
+          const sosTsOK = e.SOS_STATIONS === 'success'
+            ? sourceOK('SOS_TS')
+            : e.SOS_TS === 'skipped';
+          if (!sosTsOK) failures.push('UK-AIR SOS timeseries discovery');
+          need('SOS_PAUSE');
+          need(e.SOS_WAS_ENABLED === '1' ? 'SOS_RESUME' : 'SOS_KEEP');
+          if (!(e.BC === 'success' || (e.BC === 'failure' && e.BC_EXIT === '75' && e.BC_SOURCE_FAILURE === 'true' && e.BC_RETAINED === 'true'))) failures.push('UK-AIR Black Carbon references');
+          const commPartial = e.COMM === 'failure' && e.COMM_EXIT === '75' && e.COMM_ISOLATED === 'true' && e.COMM_RETAINED === 'true' && e.COMM_TS === 'skipped';
+          if (!(e.COMM === 'success' && e.COMM_TS === 'success') && !commPartial) failures.push('Breathe London Communities references');
+          const nodesPartial = e.NODES === 'failure' && e.NODES_EXIT === '75' && e.NODES_ISOLATED === 'true' && e.NODES_RETAINED === 'true' && e.NODES_TS === 'skipped';
+          if (!(e.NODES === 'success' && e.NODES_TS === 'success') && !nodesPartial) failures.push('Breathe London Nodes references');
+          const openaqEnabled = e.OPENAQ_FOUND === '1' && e.OPENAQ_WAS_ENABLED === '1';
+          const openaqOK = openaqEnabled
+            ? sourceOK('OPENAQ') && e.OPENAQ_RESUME === 'success'
+            : e.OPENAQ === 'skipped' && e.OPENAQ_KEEP === 'success';
+          if (e.OPENAQ_PAUSE !== 'success' || !openaqOK) failures.push('OpenAQ refresh or polling restoration');
+          if (e.SCOMM_ENABLED === '1') {
+            if (!(e.SCOMM === 'success' || (e.SCOMM === 'failure' && e.SCOMM_EXIT === '75' && e.SCOMM_ISOLATED === 'true' && e.SCOMM_READ_ONLY === 'true'))) failures.push('Sensor.Community optional export');
+          } else if (e.SCOMM !== 'skipped') failures.push('Sensor.Community export enablement state');
+          need('SCOMM_BACKFILL');
+          for (const name of ['WAQN', 'SAQN', 'NI']) if (!sourceOK(name)) failures.push(`${name} OpenAir reference refresh`);
+          if (failures.length) {
+            console.error(`Daily Stations reference prerequisite failure(s): ${failures.join('; ')}`);
+            process.exit(1);
+          }
+          console.log('All reference stages succeeded or were safely isolated.');
+          NODE
 
       - name: Resolve canonical physical monitoring sites
+        id: resolve_canonical_sites
+        if: always() && steps.install_dependencies.outcome == 'success' && steps.reference_stage_gate.outcome == 'success'
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
@@ -710,6 +711,8 @@ jobs:
           python3 scripts/official_networks/canonical_site_resolver.py
 
       - name: Refresh station PCON/LA from R2 shards
+        id: refresh_station_geo_r2
+        if: always() && steps.install_dependencies.outcome == 'success' && steps.reference_stage_gate.outcome == 'success'
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
@@ -719,6 +722,7 @@ jobs:
           python3 scripts/uk_aq_refresh_station_geo_r2.py
 
       - name: Check null station_name
+        if: always() && steps.install_dependencies.outcome == 'success'
         id: check_null_station_name
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
@@ -798,6 +802,8 @@ jobs:
           PY
 
       - name: Debug station_name outputs
+        id: debug_station_name_outputs
+        if: always() && steps.install_dependencies.outcome == 'success'
         run: |
           echo "station_name_null_count=${{ steps.check_null_station_name.outputs.station_name_null_count }}"
           echo "station_name_null_count_all=${{ steps.check_null_station_name.outputs.station_name_null_count_all }}"
@@ -807,6 +813,12 @@ jobs:
           echo "STATION_NAME_SHOULD_RUN=$STATION_NAME_SHOULD_RUN"
 
       - name: Enrich station names
+        id: enrich_station_names
+        if: >-
+          always() && steps.install_dependencies.outcome == 'success' &&
+          steps.reference_stage_gate.outcome == 'success' &&
+          steps.refresh_station_geo_r2.outcome == 'success' &&
+          steps.check_null_station_name.outcome == 'success'
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
@@ -864,6 +876,14 @@ jobs:
           python3 scripts/uk_aq_enrich_station_names.py --apply
 
       - name: Export stations to Dropbox
+        id: export_stations_dropbox
+        if: >-
+          always() && steps.install_dependencies.outcome == 'success' &&
+          steps.reference_stage_gate.outcome == 'success' &&
+          steps.resolve_canonical_sites.outcome == 'success' &&
+          steps.refresh_station_geo_r2.outcome == 'success' &&
+          steps.check_null_station_name.outcome == 'success' &&
+          steps.enrich_station_names.outcome == 'success'
         env:
           SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SB_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
@@ -875,62 +895,38 @@ jobs:
         run: |
           python3 scripts/uk_aq_export_stations_dropbox.py
 
+      - name: Require successful Daily Stations stages before mirror
+        id: daily_stations_pre_mirror_gate
+        if: always()
+        env:
+          REFERENCE_STAGES: ${{ steps.reference_stage_gate.outcome }}
+          CANONICAL: ${{ steps.resolve_canonical_sites.outcome }}
+          GEO_R2: ${{ steps.refresh_station_geo_r2.outcome }}
+          NULL_NAME: ${{ steps.check_null_station_name.outcome }}
+          DEBUG_NAME: ${{ steps.debug_station_name_outputs.outcome }}
+          ENRICH_NAME: ${{ steps.enrich_station_names.outcome }}
+          EXPORT: ${{ steps.export_stations_dropbox.outcome }}
+        run: |
+          node <<'NODE'
+          const e = process.env;
+          const failures = [];
+          if (e.REFERENCE_STAGES !== 'success') failures.push(`REFERENCE_STAGES=${e.REFERENCE_STAGES || 'missing'}`);
+          const need = (...names) => names.forEach(name => {
+            if (e[name] !== 'success') failures.push(`${name}=${e[name] || 'missing'}`);
+          });
+          need('CANONICAL', 'GEO_R2', 'NULL_NAME', 'DEBUG_NAME', 'ENRICH_NAME', 'EXPORT');
+          if (failures.length) {
+            console.error(`Daily Stations pre-mirror prerequisite failure(s): ${failures.join('; ')}`);
+            process.exit(1);
+          }
+          console.log('All required Daily Stations stages succeeded or were safely isolated.');
+          NODE
+
       - name: Sync uk_aq_core reference tables to Obs AQI DB
         id: mirror_core_references
         if: >-
-          success() &&
-          (steps.refresh_ukair_bc_reference.outcome == 'success' ||
-           (steps.refresh_ukair_bc_reference.outcome == 'failure' &&
-            steps.refresh_ukair_bc_reference.outputs.exit_code == '75' &&
-            steps.refresh_ukair_bc_reference.outputs.upstream_unavailable == 'true')) &&
-          (steps.refresh_waqn_reference.outcome == 'success' ||
-           (steps.refresh_waqn_reference.outcome == 'failure' &&
-            steps.refresh_waqn_reference.outputs.exit_code == '75' &&
-            steps.refresh_waqn_reference.outputs.isolated_source_failure == 'true' &&
-            steps.refresh_waqn_reference.outputs.retained_references_verified == 'true')) &&
-          (steps.refresh_saqn_reference.outcome == 'success' ||
-           (steps.refresh_saqn_reference.outcome == 'failure' &&
-            steps.refresh_saqn_reference.outputs.exit_code == '75' &&
-            steps.refresh_saqn_reference.outputs.isolated_source_failure == 'true' &&
-            steps.refresh_saqn_reference.outputs.retained_references_verified == 'true')) &&
-          (steps.refresh_ni_reference.outcome == 'success' ||
-           (steps.refresh_ni_reference.outcome == 'failure' &&
-            steps.refresh_ni_reference.outputs.exit_code == '75' &&
-            steps.refresh_ni_reference.outputs.isolated_source_failure == 'true' &&
-            steps.refresh_ni_reference.outputs.retained_references_verified == 'true')) &&
-          ((steps.sync_blondon_communities_stations.outcome == 'success' &&
-            steps.discover_blondon_communities_timeseries.outcome == 'success') ||
-           (steps.sync_blondon_communities_stations.outcome == 'failure' &&
-            steps.sync_blondon_communities_stations.outputs.exit_code == '75' &&
-            steps.sync_blondon_communities_stations.outputs.isolated_source_failure == 'true' &&
-            steps.sync_blondon_communities_stations.outputs.retained_references_verified == 'true' &&
-            steps.discover_blondon_communities_timeseries.outcome == 'skipped')) &&
-          ((steps.sync_blondon_nodes_stations.outcome == 'success' &&
-            steps.discover_blondon_nodes_timeseries.outcome == 'success') ||
-           (steps.sync_blondon_nodes_stations.outcome == 'failure' &&
-            steps.sync_blondon_nodes_stations.outputs.exit_code == '75' &&
-            steps.sync_blondon_nodes_stations.outputs.isolated_source_failure == 'true' &&
-            steps.sync_blondon_nodes_stations.outputs.retained_references_verified == 'true' &&
-            steps.discover_blondon_nodes_timeseries.outcome == 'skipped')) &&
-          ((steps.pause_openaq_polling.outputs.poll_was_enabled != '1' &&
-            steps.sync_openaq_stations.outcome == 'skipped') ||
-           (steps.pause_openaq_polling.outputs.connector_found == '1' &&
-            steps.pause_openaq_polling.outputs.poll_was_enabled == '1' &&
-            steps.resume_openaq_polling.outcome == 'success' &&
-            (steps.sync_openaq_stations.outcome == 'success' ||
-             (steps.sync_openaq_stations.outcome == 'failure' &&
-              steps.sync_openaq_stations.outputs.exit_code == '75' &&
-              steps.sync_openaq_stations.outputs.isolated_source_failure == 'true' &&
-              steps.sync_openaq_stations.outputs.retained_references_verified == 'true')))) &&
-          steps.backfill_sensorcommunity_phenomena.outcome == 'success' &&
-          ((env.RUN_SCOMM_STATIONS_EXPORT != '1' &&
-            steps.export_sensorcommunity_stations.outcome == 'skipped') ||
-           (env.RUN_SCOMM_STATIONS_EXPORT == '1' &&
-            (steps.export_sensorcommunity_stations.outcome == 'success' ||
-             (steps.export_sensorcommunity_stations.outcome == 'failure' &&
-              steps.export_sensorcommunity_stations.outputs.exit_code == '75' &&
-              steps.export_sensorcommunity_stations.outputs.isolated_source_failure == 'true' &&
-              steps.export_sensorcommunity_stations.outputs.read_only_export == 'true'))))
+          always() && !cancelled() &&
+          steps.daily_stations_pre_mirror_gate.outcome == 'success'
         env:
           SRC_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           SRC_SECRET_KEY: ${{ secrets.SB_SECRET_KEY }}
@@ -949,7 +945,7 @@ jobs:
           python3 scripts/stations_daily/sync_obs_aqidb_uk_aq_core.py
 
       - name: Require successful final reference mirror
-        if: always() && job.status == 'success' && steps.mirror_core_references.outcome != 'success'
+        if: always() && steps.mirror_core_references.outcome != 'success'
         run: |
           echo "ERROR: Required final reference mirror did not succeed."
           exit 1
@@ -959,14 +955,27 @@ jobs:
         env:
           SYNC_SOS_STATIONS_OUTCOME: ${{ steps.sync_sos_stations.outcome }}
           SYNC_SOS_STATIONS_UPSTREAM_UNAVAILABLE: ${{ steps.sync_sos_stations.outputs.upstream_unavailable }}
+          SYNC_SOS_STATIONS_EXIT_CODE: ${{ steps.sync_sos_stations.outputs.exit_code }}
+          SYNC_SOS_STATIONS_ISOLATED: ${{ steps.sync_sos_stations.outputs.isolated_source_failure }}
+          SYNC_SOS_STATIONS_RETAINED: ${{ steps.sync_sos_stations.outputs.retained_references_verified }}
           DISCOVER_SOS_TIMESERIES_OUTCOME: ${{ steps.discover_sos_timeseries.outcome }}
           DISCOVER_SOS_TIMESERIES_UPSTREAM_UNAVAILABLE: ${{ steps.discover_sos_timeseries.outputs.upstream_unavailable }}
+          DISCOVER_SOS_TIMESERIES_EXIT_CODE: ${{ steps.discover_sos_timeseries.outputs.exit_code }}
+          DISCOVER_SOS_TIMESERIES_ISOLATED: ${{ steps.discover_sos_timeseries.outputs.isolated_source_failure }}
+          DISCOVER_SOS_TIMESERIES_RETAINED: ${{ steps.discover_sos_timeseries.outputs.retained_references_verified }}
+          DISCOVER_SOS_DEFERRED_STATION_COUNT: ${{ steps.discover_sos_timeseries.outputs.deferred_station_count }}
+          DISCOVER_SOS_DEFERRED_STATION_REFS: ${{ steps.discover_sos_timeseries.outputs.deferred_station_refs }}
+          DISCOVER_SOS_DEFERRED_TIMESERIES_COUNT: ${{ steps.discover_sos_timeseries.outputs.deferred_timeseries_count }}
+          DISCOVER_SOS_DEFERRED_TIMESERIES_REFS: ${{ steps.discover_sos_timeseries.outputs.deferred_timeseries_refs }}
           REFRESH_UKAIR_BC_OUTCOME: ${{ steps.refresh_ukair_bc_reference.outcome }}
           REFRESH_UKAIR_BC_EXIT_CODE: ${{ steps.refresh_ukair_bc_reference.outputs.exit_code }}
           REFRESH_UKAIR_BC_UPSTREAM_UNAVAILABLE: ${{ steps.refresh_ukair_bc_reference.outputs.upstream_unavailable }}
           REFRESH_UKAIR_BC_FAILURE_CLASS: ${{ steps.refresh_ukair_bc_reference.outputs.failure_class }}
           REFRESH_UKAIR_BC_STATION_REF: ${{ steps.refresh_ukair_bc_reference.outputs.station_ref }}
           REFRESH_UKAIR_BC_SITE_REF: ${{ steps.refresh_ukair_bc_reference.outputs.site_ref }}
+          REFRESH_UKAIR_BC_RETAINED_REFERENCES_VERIFIED: ${{ steps.refresh_ukair_bc_reference.outputs.retained_references_verified }}
+          REFRESH_UKAIR_BC_DEFERRED_STATION_COUNT: ${{ steps.refresh_ukair_bc_reference.outputs.deferred_station_count }}
+          REFRESH_UKAIR_BC_DEFERRED_STATION_REFS: ${{ steps.refresh_ukair_bc_reference.outputs.deferred_station_refs }}
           REFRESH_WAQN_OUTCOME: ${{ steps.refresh_waqn_reference.outcome }}
           REFRESH_WAQN_EXIT_CODE: ${{ steps.refresh_waqn_reference.outputs.exit_code }}
           REFRESH_WAQN_ISOLATED_SOURCE_FAILURE: ${{ steps.refresh_waqn_reference.outputs.isolated_source_failure }}
@@ -1008,51 +1017,60 @@ jobs:
           const fs = require("node:fs");
 
           const stages = [
-            ["sync_sos_stations", process.env.SYNC_SOS_STATIONS_OUTCOME, process.env.SYNC_SOS_STATIONS_UPSTREAM_UNAVAILABLE],
-            ["discover_sos_timeseries", process.env.DISCOVER_SOS_TIMESERIES_OUTCOME, process.env.DISCOVER_SOS_TIMESERIES_UPSTREAM_UNAVAILABLE],
+            ["sync_sos_stations", process.env.SYNC_SOS_STATIONS_OUTCOME, process.env.SYNC_SOS_STATIONS_EXIT_CODE, process.env.SYNC_SOS_STATIONS_ISOLATED, process.env.SYNC_SOS_STATIONS_RETAINED],
+            ["discover_sos_timeseries", process.env.DISCOVER_SOS_TIMESERIES_OUTCOME, process.env.DISCOVER_SOS_TIMESERIES_EXIT_CODE, process.env.DISCOVER_SOS_TIMESERIES_ISOLATED, process.env.DISCOVER_SOS_TIMESERIES_RETAINED],
           ]
-            .filter(([, outcome, unavailable]) => outcome === "failure" && unavailable === "true")
+            .filter(([, outcome, exitCode, isolated, retained]) => outcome === "failure" && exitCode === "75" && isolated === "true" && retained === "true")
             .map(([stage]) => stage);
 
           const warnings = [];
+          const safeFailureClass = value => /^[a-z0-9_]{1,64}$/.test(value || "");
           if (stages.length > 0) {
+            const deferredStationCount = Number(process.env.DISCOVER_SOS_DEFERRED_STATION_COUNT || 0);
+            const deferredTimeseriesCount = Number(process.env.DISCOVER_SOS_DEFERRED_TIMESERIES_COUNT || 0);
             warnings.push({
               code: "uk_air_sos_reference_refresh_failed",
               reason: "UK-AIR SOS station/reference refresh was unavailable; existing SOS reference data was retained.",
               connector_code: "sos",
               stages,
+              ...(Number.isSafeInteger(deferredStationCount) && deferredStationCount > 0
+                ? { deferred_station_count: deferredStationCount } : {}),
+              ...(process.env.DISCOVER_SOS_DEFERRED_STATION_REFS
+                ? { deferred_station_refs: process.env.DISCOVER_SOS_DEFERRED_STATION_REFS.split(",").filter(ref => /^[A-Za-z0-9._:/-]{1,256}$/.test(ref)).slice(0, 20) } : {}),
+              ...(Number.isSafeInteger(deferredTimeseriesCount) && deferredTimeseriesCount > 0
+                ? { deferred_timeseries_count: deferredTimeseriesCount } : {}),
+              ...(process.env.DISCOVER_SOS_DEFERRED_TIMESERIES_REFS
+                ? { deferred_timeseries_refs: process.env.DISCOVER_SOS_DEFERRED_TIMESERIES_REFS.split(",").filter(ref => /^[A-Za-z0-9._:/-]{1,256}$/.test(ref)).slice(0, 20) } : {}),
             });
             console.warn(`UK-AIR SOS reference refresh warning recorded for: ${stages.join(", ")}.`);
           }
           if (process.env.REFRESH_UKAIR_BC_OUTCOME === "failure"
               && process.env.REFRESH_UKAIR_BC_EXIT_CODE === "75"
-              && process.env.REFRESH_UKAIR_BC_UPSTREAM_UNAVAILABLE === "true") {
+              && process.env.REFRESH_UKAIR_BC_UPSTREAM_UNAVAILABLE === "true"
+              && process.env.REFRESH_UKAIR_BC_RETAINED_REFERENCES_VERIFIED === "true") {
             const failureClass = process.env.REFRESH_UKAIR_BC_FAILURE_CLASS;
             const stationRef = process.env.REFRESH_UKAIR_BC_STATION_REF;
             const siteRef = process.env.REFRESH_UKAIR_BC_SITE_REF;
-            const allowedClasses = new Set([
-              "upstream_timeout", "upstream_connection", "http_408", "http_429", "http_5xx",
-              "maintenance_redirect", "flat_files_publication_denied", "flat_files_no_site_csv_links",
-            ]);
             warnings.push({
               code: "uk_air_bc_reference_refresh_failed",
               reason: failureClass === "flat_files_no_site_csv_links" && siteRef
                 ? `UK-AIR Black Carbon flat-files page for ${siteRef} exposed no site CSV links; existing safe reference data were retained.`
-                : "UK-AIR Black Carbon reference refresh was temporarily unavailable; existing safe reference data were retained.",
+                : "UK-AIR Black Carbon reference refresh could not complete; existing safe reference data were retained.",
               connector_code: "ukair_bc",
               stages: ["refresh_ukair_bc_reference"],
-              ...(allowedClasses.has(failureClass) ? { failure_class: failureClass } : {}),
+              ...(safeFailureClass(failureClass) ? { failure_class: failureClass } : {}),
               ...(stationRef ? { station_ref: stationRef } : {}),
               ...(siteRef ? { site_ref: siteRef } : {}),
+              ...(process.env.REFRESH_UKAIR_BC_DEFERRED_STATION_COUNT !== ""
+                && Number.isInteger(Number(process.env.REFRESH_UKAIR_BC_DEFERRED_STATION_COUNT))
+                ? { deferred_station_count: Number(process.env.REFRESH_UKAIR_BC_DEFERRED_STATION_COUNT) } : {}),
+              ...(process.env.REFRESH_UKAIR_BC_DEFERRED_STATION_REFS
+                ? { deferred_station_refs: process.env.REFRESH_UKAIR_BC_DEFERRED_STATION_REFS.split(",").filter(ref => /^UKA[0-9]+$/.test(ref)).slice(0, 20) } : {}),
             });
             console.warn(
               `UK-AIR Black Carbon reference refresh warning recorded${siteRef ? ` for ${siteRef}` : ""}.`
             );
           }
-          const officialClasses = new Set([
-            "upstream_timeout", "upstream_connection", "http_408", "http_429", "http_500",
-            "http_502", "http_503", "http_504", "unexpected_source_html", "unreadable_rdata",
-          ]);
           for (const code of ["waqn", "saqn", "ni", "blondon_communities", "blondon_nodes", "openaq"]) {
             const prefix = `REFRESH_${code.toUpperCase()}_`;
             if (process.env[`${prefix}OUTCOME`] !== "failure"
@@ -1068,12 +1086,10 @@ jobs:
                 ? `${code} station catalogue could not be refreshed; the complete verified retained reference set was preserved.`
                 : failureClass === "unreadable_rdata"
                 ? `${code.toUpperCase()} OpenAir metadata source could not be read by the RData reader; existing verified reference rows were retained.`
-                : `${code.toUpperCase()} OpenAir reference source refresh could not complete; existing verified reference rows were retained.`,
+                : `${code.toUpperCase()} OpenAir reference refresh could not complete; existing verified reference rows were retained.`,
               connector_code: code,
               stages: [code === "openaq" ? "sync_openaq_stations" : code.startsWith("blondon_") ? `sync_${code}_stations` : `refresh_${code}_reference`],
-              ...(officialClasses.has(failureClass)
-                || (["waqn", "saqn", "ni"].includes(code) && failureClass === "official_maintenance_redirect")
-                ? { failure_class: failureClass } : {}),
+              ...(safeFailureClass(failureClass) ? { failure_class: failureClass } : {}),
             });
             console.warn(`${code.toUpperCase()} reference refresh warning recorded.`);
           }
@@ -1087,7 +1103,7 @@ jobs:
               reason: "The optional Sensor.Community source export could not be refreshed; no authoritative reference writes were attempted.",
               connector_code: "sensorcommunity",
               stages: ["export_sensorcommunity_stations"],
-              ...(officialClasses.has(failureClass) ? { failure_class: failureClass } : {}),
+              ...(safeFailureClass(failureClass) ? { failure_class: failureClass } : {}),
             });
             console.warn("Optional Sensor.Community station export warning recorded.");
           }

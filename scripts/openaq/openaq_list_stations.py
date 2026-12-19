@@ -403,7 +403,9 @@ class OpenAQClient:
         time.sleep(min(30, 2**attempt))
 
     def _daily_catalogue_page(self, params: Dict[str, Any]) -> Any:
-        from scripts.stations_daily.reference_source import SourceUnavailable, acquire_reference_bytes
+        from scripts.stations_daily.reference_source import (
+            SourceUnavailable, acquire_reference_bytes, decode_source_json,
+        )
 
         last_response = None
 
@@ -428,21 +430,24 @@ class OpenAQClient:
                     expected_format="json", timeout=self.timeout,
                     before_request=before_request, response_observer=observe_response,
                 )
+                return decode_source_json(body)
             except SourceUnavailable as exc:
                 LOG.warning("OpenAQ catalogue attempt=%s/%s failure_class=%s", attempt, self.retries, exc.failure_class)
-                if attempt == self.retries:
-                    raise SourceUnavailable(exc.failure_class, attempt) from None
+                if not exc.retryable or attempt == self.retries:
+                    raise SourceUnavailable(
+                        exc.failure_class, attempt, retryable=exc.retryable
+                    ) from None
                 if exc.failure_class == "http_429" and last_response is not None:
                     delay = self._rate_limit_delay_seconds(self._rate_limit_info(last_response).get("reset")) or min(60, 2**attempt)
                     time.sleep(delay)
                 else:
                     self._sleep(attempt)
                 continue
-            # Bad non-HTML JSON is a fatal format error, never a source retry.
-            return json.loads(body)
         raise AssertionError("unreachable")
 
     def _daily_locations(self, bbox: str, limit: int, max_pages: Optional[int]) -> List[Dict[str, Any]]:
+        from scripts.stations_daily.reference_source import SourceUnavailable
+
         if limit <= 0 or max_pages:
             raise RuntimeError("Daily Stations requires a positive page size and an unlimited complete catalogue")
         page_size, page = min(limit, 1000), 1
@@ -453,25 +458,25 @@ class OpenAQClient:
         while True:
             payload = self._daily_catalogue_page({"bbox": bbox, "limit": page_size, "page": page})
             if not isinstance(payload, dict) or not isinstance(payload.get("results"), list) or not isinstance(payload.get("meta"), dict):
-                raise RuntimeError("Invalid OpenAQ catalogue page schema")
+                raise SourceUnavailable("source_catalogue_invalid")
             rows, meta = payload["results"], payload["meta"]
             if str(meta.get("page")) != str(page) or str(meta.get("limit")) != str(page_size) or len(rows) > page_size:
-                raise RuntimeError("Inconsistent OpenAQ pagination metadata")
+                raise SourceUnavailable("source_catalogue_invalid")
             found = meta.get("found")
             if isinstance(found, int) and not isinstance(found, bool) and found >= 0:
                 if expected_count is not None and expected_count != found:
-                    raise RuntimeError("OpenAQ catalogue count changed between pages")
+                    raise SourceUnavailable("source_catalogue_incomplete")
                 expected_count = found
             elif isinstance(found, str) and re.fullmatch(r">\s*[0-9]+", found):
                 lower_bound = int(found.lstrip("> "))
             else:
-                raise RuntimeError("Ambiguous OpenAQ catalogue count")
+                raise SourceUnavailable("source_catalogue_invalid")
             for location in rows:
                 if not isinstance(location, dict) or not str(location.get("id") or "").isdigit() or int(location["id"]) <= 0 or not isinstance(location.get("sensors"), list):
-                    raise RuntimeError("Invalid OpenAQ catalogue location schema")
+                    raise SourceUnavailable("source_catalogue_invalid")
                 location_id = str(location["id"])
                 if location_id in location_ids:
-                    raise RuntimeError("Repeated OpenAQ location across catalogue pages")
+                    raise SourceUnavailable("source_catalogue_inconsistent")
                 location_ids.add(location_id)
                 for sensor in location["sensors"]:
                     if (
@@ -481,18 +486,18 @@ class OpenAQClient:
                         or not isinstance(sensor["parameter"].get("units"), str) or not sensor["parameter"]["units"].strip()
                         or str(sensor["id"]) in sensor_ids
                     ):
-                        raise RuntimeError("Invalid or contradictory OpenAQ sensor schema")
+                        raise SourceUnavailable("source_catalogue_invalid")
                     sensor_ids.add(str(sensor["id"]))
             results.extend(rows)
             if expected_count is not None and len(results) > expected_count:
-                raise RuntimeError("OpenAQ catalogue exceeds its declared count")
+                raise SourceUnavailable("source_catalogue_incomplete")
             if len(rows) < page_size or (expected_count is not None and len(results) == expected_count):
                 if (
                     not results or not sensor_ids
                     or (expected_count is not None and len(results) != expected_count)
                     or (lower_bound is not None and len(results) <= lower_bound)
                 ):
-                    raise RuntimeError("Empty or incomplete OpenAQ catalogue")
+                    raise SourceUnavailable("source_catalogue_incomplete")
                 return results
             page += 1
 
@@ -1169,7 +1174,29 @@ def main() -> int:
             return retained_source_failure_exit(writer.conn, exc)
         LOG.info("Fetched %s locations from OpenAQ.", len(locations))
 
-        normalized = [normalize_location(location) for location in locations]
+        from scripts.stations_daily.reference_source import SourceUnavailable
+        try:
+            normalized = [normalize_location(location) for location in locations]
+            parameters = _collect_parameters(locations)
+            # Validate the source-derived timeseries identity plan before the
+            # connector, station, phenomenon or timeseries writer is invoked.
+            parameter_ids = {name: 1 for name in parameters}
+            station_ids = {str(location["id"]): 1 for location in locations}
+            _collect_timeseries_rows(
+                locations, 1, OPENAQ_SERVICE_REF, station_ids, parameter_ids
+            )
+        except SourceUnavailable as exc:
+            if not args.daily_stations_isolate_source_failure:
+                raise
+            from scripts.stations_daily.openaq_reference_isolation import retained_source_failure_exit
+            return retained_source_failure_exit(writer.conn, exc)
+        except Exception:
+            if not args.daily_stations_isolate_source_failure:
+                raise
+            from scripts.stations_daily.openaq_reference_isolation import retained_source_failure_exit
+            return retained_source_failure_exit(
+                writer.conn, SourceUnavailable("source_catalogue_invalid")
+            )
         missing_coords = sum(
             1 for row in normalized if row.get("longitude") is None or row.get("latitude") is None
         )
@@ -1192,7 +1219,6 @@ def main() -> int:
                 OPENAQ_SERVICE_REF,
                 station_refs,
             )
-            parameters = _collect_parameters(locations)
             phenomenon_id_by_name = writer.upsert_phenomena(connector_id, parameters)
             timeseries_rows = _collect_timeseries_rows(
                 locations,

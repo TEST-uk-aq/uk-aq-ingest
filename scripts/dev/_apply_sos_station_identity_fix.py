@@ -5,7 +5,7 @@ from pathlib import Path
 
 SOURCE = Path("scripts/sos/sos_ingest.py")
 TEST = Path("tests/test_sos_station_identity.py")
-EXPECTED_BLOB_SHA = "4dd8b881ddd80f34f764c559cf278492bc6ae109"
+EXPECTED_BLOB_SHA = "18ea015e96ba3ea8f40d2d4bae36111d32d8f632"
 
 
 def git_blob_sha(text: str) -> str:
@@ -226,21 +226,27 @@ source = replace_once(
         else:
             for ts in filtered:
                 station_value = _extract_station_ref(ts)
-                if station_value is None:
-                    station_value = _extract_station_ref_from_label(ts.get("label"))
                 if station_value is not None:
                     station_refs_to_map.append(str(station_value))
         station_refs_to_map = list(dict.fromkeys(station_refs_to_map))''',
     '''        trusted_station_refs = (
             catalogue_station_refs
-            if catalogue_station_refs is not None
+            if self.client._daily_reference_isolation
+            and catalogue_station_refs is not None
             else station_refs
         )
         station_refs_to_map = list(dict.fromkeys(
             str(station_ref)
             for station_ref in (trusted_station_refs or [])
             if station_ref is not None and str(station_ref).strip()
-        ))''',
+        ))
+        station_refs_to_map.extend(
+            str(station_ref)
+            for ts in filtered
+            for station_ref in [_extract_station_ref(ts)]
+            if station_ref is not None and str(station_ref).strip()
+        )
+        station_refs_to_map = list(dict.fromkeys(station_refs_to_map))''',
     "trusted catalogue station refs",
 )
 

@@ -34,6 +34,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from scripts.uk_aq_phenomena_rpc import upsert_phenomena_via_rpc
 from scripts.uk_aq_supabase import SupabaseSchemas, create_supabase_client
+from scripts.stations_daily.reference_source import SourceUnavailable
 
 
 LOG = logging.getLogger("ukair_bc_reference_refresh")
@@ -145,39 +146,50 @@ PROPERTY_CONFIG: Dict[str, Dict[str, Any]] = {
 }
 
 
-class SourceFormatError(RuntimeError):
-    """Raised when an official UK-AIR response is structurally incompatible."""
+class SourceFormatError(SourceUnavailable):
+    """A completed official response could not be parsed as source data."""
+
+    def __init__(self, _diagnostic: str) -> None:
+        super().__init__("source_payload_invalid")
+
+
+class SourceSafetyError(RuntimeError):
+    """Unsafe destination, credential boundary, or local source configuration."""
 
 
 class MissingSiteCsvLinks(SourceFormatError):
     """The official flat-files page listed no CSV links for the requested site."""
 
 
-class SourceAcquisitionUnavailable(RuntimeError):
-    """An official source request exhausted its bounded temporary-failure retries."""
+class SourceAcquisitionUnavailable(SourceUnavailable):
+    """A pre-write failure from an official source acquisition boundary."""
 
     def __init__(
         self, url: str, failure_class: str, attempts: int, http_status: Optional[int] = None,
         *, site_ref: Optional[str] = None, station_ref: Optional[str] = None,
+        retryable: Optional[bool] = None,
     ) -> None:
         parsed = urlparse(url)
         # Keep diagnostics bounded and omit query/user information.
         self.source_url = f"{UK_AIR_BASE_URL}{parsed.path[:200]}"
-        self.failure_class = failure_class
-        self.attempts = attempts
         self.http_status = http_status
         self.site_ref = site_ref
         self.station_ref = normalize_uka(station_ref) if station_ref else None
-        detail = f"HTTP {http_status}" if http_status is not None else failure_class
-        site = f" for {site_ref}" if site_ref else ""
-        super().__init__(
-            f"UK-AIR source unavailable{site} ({detail}) after {attempts} attempts: "
-            f"{self.source_url}"
-        )
+        super().__init__(failure_class, attempts, retryable=retryable)
 
 
 class RetainedReferenceSourceUnavailable(SourceAcquisitionUnavailable):
     """A pre-write source outage with independently verified retained references."""
+
+    def __init__(
+        self, *args: Any, deferred_station_count: Optional[int] = None,
+        deferred_station_refs: Sequence[str] = (), **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.deferred_station_count = deferred_station_count
+        self.deferred_station_refs = tuple(
+            sorted({ref for ref in deferred_station_refs if UKA_RE.fullmatch(ref)})[:20]
+        )
 
 
 def is_official_source_url(url: str) -> bool:
@@ -399,7 +411,7 @@ def catalogue_request_url(
         or "#" in url or url.startswith("//")
         or (relative_to is not None and "?" in url)
     ):
-        raise SourceFormatError("Ambiguous UK-AIR catalogue request URL")
+        raise SourceSafetyError("Ambiguous UK-AIR catalogue request URL")
     try:
         parts = urlparse(url)
         if (
@@ -424,7 +436,7 @@ def catalogue_request_url(
         if ACCESS_CHALLENGE_RE.search(parts.path):
             raise ValueError("access challenge destination")
     except ValueError as exc:
-        raise SourceFormatError("Unsafe UK-AIR catalogue request destination") from exc
+        raise SourceSafetyError("Unsafe UK-AIR catalogue request destination") from None
     return resolved
 
 
@@ -439,13 +451,15 @@ def is_black_carbon_catalogue_search(url: str) -> bool:
 
 
 def check_catalogue_response_metadata(response: requests.Response) -> None:
-    if any(name in response.headers for name in (
-        "WWW-Authenticate", "Proxy-Authenticate", "Refresh", "CF-Mitigated"
-    )) or any(
+    if "Proxy-Authenticate" in response.headers or "Refresh" in response.headers:
+        raise SourceSafetyError("UK-AIR catalogue response has unsafe routing or proxy metadata")
+    if "CF-Mitigated" in response.headers or "WWW-Authenticate" in response.headers:
+        raise SourceUnavailable("provider_access_refused", retryable=False)
+    if any(
         ACCESS_CHALLENGE_RE.search(f"{name}: {value}")
         for name, value in response.headers.items()
     ):
-        raise SourceFormatError("UK-AIR catalogue response has access/challenge metadata")
+        raise SourceUnavailable("provider_access_refused", retryable=False)
 
 
 def bounded_catalogue_html(response: requests.Response) -> str:
@@ -477,19 +491,19 @@ def request_catalogue_search(
         )
         try:
             if response.history or response.url != current_url:
-                raise SourceFormatError("Incomplete/conflicting UK-AIR redirect metadata")
+                raise SourceSafetyError("Incomplete/conflicting UK-AIR redirect metadata")
             check_catalogue_response_metadata(response)
             if response.status_code in CATALOGUE_REDIRECT_STATUSES:
                 location = response.headers.get("Location", "")
                 if redirects == 2 or not location or "," in location:
-                    raise SourceFormatError("Invalid or excessive UK-AIR catalogue redirects")
+                    raise SourceSafetyError("Invalid or excessive UK-AIR catalogue redirects")
                 target = catalogue_request_url(location, relative_to=current_url)
                 bounded_catalogue_html(response)
                 response.close()
                 current_url = target
                 continue
             if "Location" in response.headers or 300 <= response.status_code < 400:
-                raise SourceFormatError("Unexpected UK-AIR catalogue redirect metadata")
+                raise SourceSafetyError("Unexpected UK-AIR catalogue redirect metadata")
             if redirects and urlparse(current_url).path == "/maintenance/":
                 if response.status_code == 200:
                     media_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
@@ -507,7 +521,7 @@ def request_catalogue_search(
                     ):
                         raise SourceFormatError("UK-AIR maintenance response is not a recognisable HTML document")
                     if not eligible:
-                        raise SourceFormatError("Maintenance redirect outside authorised Black Carbon search")
+                        raise SourceSafetyError("Maintenance redirect outside authorised Black Carbon search")
                     return response, True
             # Preserve the existing eager read inside the retry boundary for
             # ordinary search pages (including connection/read failures).
@@ -532,7 +546,7 @@ def request_with_retry(
     station_ref: Optional[str] = None,
 ) -> requests.Response:
     if not is_official_source_url(url):
-        raise SourceFormatError("Reference acquisition requires an official HTTPS UK-AIR URL")
+        raise SourceSafetyError("Reference acquisition requires an official HTTPS UK-AIR URL")
     endpoint = f"{UK_AIR_BASE_URL}{urlparse(url).path[:200]}"
     publication_denials = 0
     missing_site_link_attempts = 0
@@ -549,8 +563,10 @@ def request_with_retry(
                 response = session.get(url, timeout=timeout)
             with response:
                 if not is_official_source_url(response.url):
-                    raise SourceFormatError("UK-AIR acquisition redirected outside the official source")
+                    raise SourceSafetyError("UK-AIR acquisition redirected outside the official source")
                 status = response.status_code
+                if status == 407:
+                    raise SourceSafetyError("UK-AIR catalogue proxy authentication failure")
                 if maintenance_redirect:
                     failure_class = "maintenance_redirect"
                 elif (
@@ -578,7 +594,7 @@ def request_with_retry(
                                 session, station_ref, timeout=timeout, retries=retries
                             )
                             if current_mapping.site_ref != flat_files_site_ref:
-                                raise SourceFormatError(
+                                raise SourceSafetyError(
                                     f"UK-AIR source mapping for {station_ref} does not confirm {flat_files_site_ref}"
                                 )
                             site_ref_verified = True
@@ -600,8 +616,12 @@ def request_with_retry(
                     publication_denials += 1
                     status = 403  # Status of the corroborating annual file.
                 elif status not in RETRYABLE_HTTP_STATUSES:
-                    if status >= 400:
-                        raise RuntimeError(f"Non-retryable UK-AIR HTTP {status}: {endpoint}")
+                    if status != 200:
+                        raise SourceAcquisitionUnavailable(
+                            endpoint, f"http_{status}", attempt, status,
+                            site_ref=flat_files_site_ref, station_ref=station_ref,
+                            retryable=False,
+                        )
                     response.content  # Keep normal page reads inside the retry boundary.
                     return response
                 else:
@@ -617,7 +637,20 @@ def request_with_retry(
                 "upstream_timeout" if isinstance(exc, requests.Timeout) else "upstream_connection"
             )
         except requests.RequestException as exc:
-            raise RuntimeError(f"Non-retryable UK-AIR {type(exc).__name__}: {endpoint}") from exc
+            if isinstance(exc, (
+                requests.exceptions.SSLError,
+                requests.exceptions.ProxyError,
+                requests.exceptions.InvalidURL,
+                requests.exceptions.InvalidSchema,
+                requests.exceptions.MissingSchema,
+            )):
+                raise RuntimeError(
+                    f"Non-retryable UK-AIR {type(exc).__name__}: {endpoint}"
+                ) from None
+            failed_url = getattr(getattr(exc, "request", None), "url", None) or url
+            if not is_official_source_url(failed_url):
+                raise RuntimeError("Request failure outside the official UK-AIR source") from None
+            failure_class = "source_transport_error"
         if failure_class == FLAT_FILES_PUBLICATION_DENIED:
             LOG.warning(
                 "UK-AIR flat-files acquisition failed for %s (%s/%s, %s, corroborating HTTP %s)",
@@ -665,7 +698,11 @@ def acquire_catalogue(
         path = Path(catalogue_csv)
         content = path.read_bytes()
         source_url = csv_url or search_url
-        return parse_catalogue_csv(content), source_url, utc_now_iso()
+        try:
+            catalogue = parse_catalogue_csv(content)
+        except SourceUnavailable:
+            raise SourceSafetyError("Configured local Black Carbon catalogue is invalid") from None
+        return catalogue, source_url, utc_now_iso()
     resolved_csv_url = csv_url
     if not resolved_csv_url:
         search_response = request_with_retry(
@@ -843,7 +880,7 @@ def request_direct_source(
     session: requests.Session, url: str, *, timeout: int
 ) -> requests.Response:
     if not is_official_source_url(url):
-        raise SourceFormatError("Direct acquisition requires an official HTTPS UK-AIR URL")
+        raise SourceSafetyError("Direct acquisition requires an official HTTPS UK-AIR URL")
 
     def validate_response(response: requests.Response, **_kwargs: Any) -> None:
         # Requests prepares the next redirect even with allow_redirects=False.
@@ -857,7 +894,7 @@ def request_direct_source(
             or 300 <= response.status_code < 400
         ):
             response.close()
-            raise SourceFormatError("Unexpected UK-AIR flat-files or annual-file request destination")
+            raise SourceSafetyError("Unexpected UK-AIR flat-files or annual-file request destination")
 
     return session.get(
         url, timeout=timeout, allow_redirects=False, stream=True,
@@ -1479,9 +1516,7 @@ def validated_retained_bridge_files(
     return files
 
 
-def verify_retained_reference_state(
-    schemas: SupabaseSchemas, catalogue: Sequence[CatalogueStation] = ()
-) -> None:
+def verify_retained_reference_state(schemas: SupabaseSchemas) -> Set[str]:
     """Prove existing authority is safe to retain; never repair or invent references.
 
     Only called after a source-acquisition failure, before any refresh writes.
@@ -1510,9 +1545,8 @@ def verify_retained_reference_state(
         ):
             raise RuntimeError("Unsafe retained Black Carbon station identity/metadata")
         stations[int(row["id"])] = ref
-    catalogue_refs = {station.uk_air_ref for station in catalogue}
-    if not stations or not catalogue_refs.issubset(set(stations.values())):
-        raise RuntimeError("Required retained Black Carbon stations are missing")
+    if not stations:
+        raise RuntimeError("No previously accepted Black Carbon stations can be verified")
 
     phenomena = response_rows(
         schemas.core.table("phenomena").select("id,source_label,observed_property_id")
@@ -1593,6 +1627,7 @@ def verify_retained_reference_state(
         found_refs.add(ref)
     if not expected_refs.issubset(found_refs):
         raise RuntimeError("Required retained Black Carbon timeseries are missing")
+    return set(stations.values())
 
 
 def run_refresh(args: argparse.Namespace) -> Dict[str, Any]:
@@ -1607,12 +1642,13 @@ def run_refresh(args: argparse.Namespace) -> Dict[str, Any]:
             timeout=args.timeout,
             retries=args.retries,
         )
-    except SourceAcquisitionUnavailable as exc:
+    except SourceUnavailable as exc:
         schemas = SupabaseSchemas.from_client(create_supabase_client())
         verify_retained_reference_state(schemas)
         raise RetainedReferenceSourceUnavailable(
-            exc.source_url, exc.failure_class, exc.attempts, exc.http_status,
-            site_ref=exc.site_ref, station_ref=exc.station_ref,
+            UK_AIR_BASE_URL, exc.failure_class, exc.attempts,
+            getattr(exc, "http_status", None),
+            site_ref=getattr(exc, "site_ref", None), station_ref=getattr(exc, "station_ref", None),
         ) from exc
     relevant = sorted((station for station in catalogue if station.relevant), key=lambda item: item.uk_air_ref)
     if not relevant:
@@ -1636,11 +1672,17 @@ def run_refresh(args: argparse.Namespace) -> Dict[str, Any]:
                 and is_black_carbon_catalogue_search(args.search_url)
             ),
         )
-    except SourceAcquisitionUnavailable as exc:
-        verify_retained_reference_state(schemas, relevant)
+    except SourceUnavailable as exc:
+        retained_station_refs = verify_retained_reference_state(schemas)
+        deferred_refs = sorted(
+            {station.uk_air_ref for station in relevant} - retained_station_refs
+        )
         raise RetainedReferenceSourceUnavailable(
-            exc.source_url, exc.failure_class, exc.attempts, exc.http_status,
-            site_ref=exc.site_ref, station_ref=exc.station_ref,
+            UK_AIR_BASE_URL, exc.failure_class, exc.attempts,
+            getattr(exc, "http_status", None),
+            site_ref=getattr(exc, "site_ref", None), station_ref=getattr(exc, "station_ref", None),
+            deferred_station_count=len(deferred_refs),
+            deferred_station_refs=deferred_refs,
         ) from exc
     metadata = resolve_metadata(schemas)
     connector_id = int(metadata["connector"]["id"])
@@ -1857,6 +1899,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             **({"http_status": exc.http_status} if exc.http_status is not None else {}),
             **({"site_ref": exc.site_ref} if exc.site_ref is not None else {}),
             **({"station_ref": exc.station_ref} if exc.station_ref is not None else {}),
+            **({"deferred_station_count": exc.deferred_station_count}
+               if exc.deferred_station_count is not None else {}),
+            **({"deferred_station_refs": list(exc.deferred_station_refs)}
+               if exc.deferred_station_refs else {}),
             "reference_state_retained": True,
         })
         if os.getenv("GITHUB_OUTPUT"):
@@ -1866,6 +1912,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     handle.write(f"site_ref={exc.site_ref}\n")
                 if exc.station_ref is not None:
                     handle.write(f"station_ref={exc.station_ref}\n")
+                if exc.deferred_station_count is not None:
+                    handle.write(f"deferred_station_count={exc.deferred_station_count}\n")
+                if exc.deferred_station_refs:
+                    handle.write(
+                        "deferred_station_refs="
+                        + ",".join(exc.deferred_station_refs)
+                        + "\n"
+                    )
+                handle.write("retained_references_verified=true\n")
         return UPSTREAM_UNAVAILABLE_EXIT_CODE
     except Exception as exc:
         LOG.error("UK-AIR Black Carbon reference refresh failed: %s", exc)

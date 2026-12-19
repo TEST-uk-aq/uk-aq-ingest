@@ -364,7 +364,10 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_daily_export(client: SensorCommunityClient) -> List[Dict[str, Any]]:
-    from scripts.stations_daily.reference_source import SOURCE_ATTEMPTS, SOURCE_RETRY_DELAYS, SourceUnavailable, acquire_reference_bytes
+    from scripts.stations_daily.reference_source import (
+        SOURCE_ATTEMPTS, SOURCE_RETRY_DELAYS, SourceUnavailable,
+        acquire_reference_bytes, decode_source_json,
+    )
 
     for attempt in range(1, SOURCE_ATTEMPTS + 1):
         try:
@@ -374,17 +377,25 @@ def load_daily_export(client: SensorCommunityClient) -> List[Dict[str, Any]]:
             )
         except SourceUnavailable as exc:
             LOG.warning("Sensor.Community export attempt=%s/%s failure_class=%s", attempt, SOURCE_ATTEMPTS, exc.failure_class)
-            if attempt == SOURCE_ATTEMPTS:
-                raise SourceUnavailable(exc.failure_class, attempt) from None
+            if not exc.retryable or attempt == SOURCE_ATTEMPTS:
+                raise SourceUnavailable(
+                    exc.failure_class, attempt, retryable=exc.retryable
+                ) from None
             time.sleep(SOURCE_RETRY_DELAYS[attempt - 1])
             continue
-        payload = json.loads(body)
-        if not isinstance(payload, list) or not payload or any(
-            not isinstance(row, dict) or not isinstance(row.get("location"), dict)
-            or not (isinstance(row.get("sensor"), dict) or row.get("sensor_id") or row.get("id"))
-            or not _normalize_station_payload(row).get("station_ref") for row in payload
-        ):
-            raise RuntimeError("Empty or unsupported Sensor.Community country-feed schema")
+        payload = decode_source_json(body)
+        try:
+            valid_payload = isinstance(payload, list) and bool(payload) and not any(
+                not isinstance(row, dict) or not isinstance(row.get("location"), dict)
+                or not (isinstance(row.get("sensor"), dict) or row.get("sensor_id") or row.get("id"))
+                or not _normalize_station_payload(row).get("station_ref") for row in payload
+            )
+        except SourceUnavailable:
+            raise
+        except Exception:
+            raise SourceUnavailable("source_catalogue_invalid") from None
+        if not valid_payload:
+            raise SourceUnavailable("source_catalogue_invalid")
         return payload
     raise AssertionError("unreachable")
 
@@ -420,7 +431,15 @@ def main() -> int:
         else [s for s in stations if station_in_bbox_or_missing_coords(_station_stub(s), UK_BBOX)]
     )
     if args.daily_stations_isolate_source_failure and not filtered:
-        raise RuntimeError("Sensor.Community country feed produced an empty filtered export")
+        print("REFERENCE_SUMMARY_JSON " + json.dumps({
+            "connector_code": "sensorcommunity", "ok": False,
+            "failure_class": "source_catalogue_incomplete", "attempts": 1,
+            "reason": "The optional Sensor.Community source export could not be refreshed; no authoritative reference writes were attempted.",
+        }, sort_keys=True), flush=True)
+        if os.getenv("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+                handle.write("failure_class=source_catalogue_incomplete\nread_only_export=true\n")
+        return 75
     missing_coords = sum(
         1
         for station in filtered

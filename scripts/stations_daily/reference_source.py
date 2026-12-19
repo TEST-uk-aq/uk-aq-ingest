@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urljoin, urlsplit
@@ -35,15 +36,49 @@ class SourceResponseError(RuntimeError):
     """Fatal source/configuration error, with bounded diagnostics."""
 
 
-class SourceUnavailable(RuntimeError):
-    def __init__(self, failure_class: str, attempts: int = 1) -> None:
-        super().__init__(failure_class)
-        self.failure_class = failure_class
+class SourceAcquisitionFailure(RuntimeError):
+    """Typed failure raised only inside a connector's external source boundary."""
+
+    def __init__(
+        self,
+        failure_class: str = "source_failure",
+        attempts: int = 1,
+        *,
+        retryable: Optional[bool] = None,
+    ) -> None:
+        safe_class = (
+            failure_class
+            if re.fullmatch(r"[a-z0-9_]{1,64}", failure_class or "")
+            else "source_failure"
+        )
+        super().__init__(safe_class)
+        self.failure_class = safe_class
         self.attempts = attempts
+        self.retryable = (
+            retryable
+            if retryable is not None
+            else (
+                int(safe_class[5:]) in RETRY_HTTP_STATUSES
+                if re.fullmatch(r"http_[0-9]{3}", safe_class)
+                else True
+            )
+        )
+
+
+class SourceUnavailable(SourceAcquisitionFailure):
+    """Backward-compatible name for an isolated source-boundary failure."""
 
 
 class ReferencePrerequisiteError(RuntimeError):
     """Rate-budget or provider-safety prerequisites are never source outages."""
+
+
+def decode_source_json(body: bytes) -> Any:
+    """Decode JSON from a completed source response without leaking its body."""
+    try:
+        return json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise SourceUnavailable("source_payload_invalid") from None
 
 
 def _origin(url: str) -> tuple:
@@ -162,22 +197,20 @@ def acquire_reference_bytes(
                     raise SourceResponseError(
                         "Unexpected Reference response destination"
                     )
-                if any(
-                    name in response.headers
-                    for name in (
-                        "WWW-Authenticate",
-                        "Proxy-Authenticate",
-                        "Refresh",
-                        "CF-Mitigated",
-                    )
-                ) or any(
-                    ACCESS_CHALLENGE.search(str(value))
-                    for value in response.headers.values()
-                ):
+                status = response.status_code
+                if status == 407:
+                    raise SourceResponseError("Reference proxy authentication failure")
+                provider_rejection = status in (401, 403)
+                if "Proxy-Authenticate" in response.headers or "Refresh" in response.headers:
                     raise SourceResponseError(
                         "Reference response has access/challenge metadata"
                     )
-                status = response.status_code
+                if "CF-Mitigated" in response.headers or "WWW-Authenticate" in response.headers:
+                    # Record the configured provider's refusal without following,
+                    # solving or otherwise interacting with its challenge.
+                    raise SourceUnavailable("provider_access_refused", retryable=False)
+                if any(ACCESS_CHALLENGE.search(str(value)) for value in response.headers.values()) and not provider_rejection:
+                    raise SourceResponseError("Reference response has access/challenge metadata")
                 if status in REDIRECT_STATUSES:
                     if hop == 2 or not response.headers.get("Location"):
                         raise SourceResponseError(
@@ -215,7 +248,10 @@ def acquire_reference_bytes(
                 if "Location" in response.headers:
                     raise SourceResponseError("Unexpected Reference redirect metadata")
                 if status != 200 and status not in RETRY_HTTP_STATUSES:
-                    raise SourceResponseError(f"Reference source HTTP {status}")
+                    # The expected HTTPS source responded without an unsafe
+                    # redirect. Provider denial and other permanent HTTP results
+                    # are source failures, and are deliberately not retried.
+                    raise SourceUnavailable(f"http_{status}", retryable=False)
                 content_type = (
                     response.headers.get("Content-Type", "")
                     .split(";", 1)[0]
@@ -248,9 +284,9 @@ def acquire_reference_bytes(
                     if ACCESS_CHALLENGE.search(document) or re.search(
                         r"http-equiv\s*=\s*['\"]?refresh\b", document, re.IGNORECASE
                     ):
-                        raise SourceResponseError(
-                            "Reference HTML contains access/challenge evidence"
-                        )
+                        # Never interact with a challenge page; report only that
+                        # the configured source did not provide consumable data.
+                        raise SourceUnavailable("provider_access_refused", retryable=False)
                     if status in RETRY_HTTP_STATUSES:
                         raise SourceUnavailable(f"http_{status}")
                     if (
@@ -272,7 +308,7 @@ def acquire_reference_bytes(
                             and urlsplit(current_url).path == "/maintenance/"
                             else "unexpected_source_html"
                         )
-                    raise SourceResponseError("Unrecognisable Reference HTML document")
+                    raise SourceUnavailable("source_payload_invalid")
                 if status in RETRY_HTTP_STATUSES:
                     if ACCESS_CHALLENGE.search(body.decode("utf-8", errors="replace")):
                         raise SourceResponseError(
@@ -296,9 +332,7 @@ def acquire_reference_bytes(
                         )
                     )
                 ):
-                    raise SourceResponseError(
-                        "Unrecognised or incomplete RData payload"
-                    )
+                    raise SourceUnavailable("source_payload_invalid")
                 break
     except (requests.exceptions.SSLError, requests.exceptions.ProxyError):
         raise SourceResponseError("Reference source TLS/proxy failure") from None

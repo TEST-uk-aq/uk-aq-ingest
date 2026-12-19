@@ -20,6 +20,7 @@ from scripts.stations_daily.reference_source import (
     SOURCE_RETRY_DELAYS,
     SourceUnavailable,
     acquire_reference_bytes,
+    decode_source_json,
 )
 from scripts.uk_aq_supabase import SupabaseSchemas, create_supabase_client
 
@@ -48,7 +49,7 @@ def load_station_catalogue(
     *,
     params: Optional[Dict[str, str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Retry acquisition only; JSON and catalogue schema failures stay fatal."""
+    """Acquire and validate the complete source catalogue before any writes."""
     for attempt in range(1, SOURCE_ATTEMPTS + 1):
         try:
             body = acquire_reference_bytes(
@@ -59,11 +60,13 @@ def load_station_catalogue(
                 f"{connector_code} source attempt={attempt}/{SOURCE_ATTEMPTS} failure_class={exc.failure_class}",
                 flush=True,
             )
-            if attempt == SOURCE_ATTEMPTS:
-                raise SourceUnavailable(exc.failure_class, attempt) from None
+            if not exc.retryable or attempt == SOURCE_ATTEMPTS:
+                raise SourceUnavailable(
+                    exc.failure_class, attempt, retryable=exc.retryable
+                ) from None
             time.sleep(SOURCE_RETRY_DELAYS[attempt - 1])
             continue
-        payload = json.loads(body)
+        payload = decode_source_json(body)
         if connector_code == "blondon_nodes" and isinstance(payload, dict):
             candidates = [
                 payload[key]
@@ -80,7 +83,7 @@ def load_station_catalogue(
                 if isinstance(payload.get(key), list)
             ]
             if len(candidates) != 1:
-                raise RuntimeError("Ambiguous Nodes station catalogue schema")
+                raise SourceUnavailable("source_catalogue_invalid")
             payload = candidates[0]
         if (
             isinstance(payload, list)
@@ -98,9 +101,7 @@ def load_station_catalogue(
                 for row in payload
             )
         ):
-            raise RuntimeError(
-                "Empty or unsupported Breathe London station catalogue schema"
-            )
+            raise SourceUnavailable("source_catalogue_invalid")
         return payload
     raise AssertionError("unreachable")
 

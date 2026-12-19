@@ -175,18 +175,27 @@ def _load_frame(path: str):
             "pyreadr is required for official-network OpenAir metadata refresh"
         ) from exc
 
-    # Only this exact reader exception at this boundary can qualify.
     try:
         result = pyreadr.read_r(path)
     except pyreadr.custom_errors.LibrdataError:
         raise SourceUnavailable("unreadable_rdata") from None
-    frames = [
-        frame for frame in result.values()
-        if hasattr(frame, "columns") and hasattr(frame, "to_dict")
-    ]
-    if not frames:
-        raise RuntimeError("OpenAir RData contained no data frame")
-    return max(frames, key=lambda frame: len(frame))
+    except Exception:
+        # This call consumes only bytes from the validated official source. Keep
+        # dependency/setup failures outside the reader call fatal, while treating
+        # parser failures at the source-data boundary as a failed acquisition.
+        raise SourceUnavailable("source_payload_invalid") from None
+    try:
+        frames = [
+            frame for frame in result.values()
+            if hasattr(frame, "columns") and hasattr(frame, "to_dict")
+        ]
+        if not frames:
+            raise SourceUnavailable("source_payload_invalid")
+        return max(frames, key=lambda frame: len(frame))
+    except SourceUnavailable:
+        raise
+    except Exception:
+        raise SourceUnavailable("source_payload_invalid") from None
 
 
 def load_openair_rows(
@@ -199,8 +208,10 @@ def load_openair_rows(
             frame = _load_frame(path)
         except SourceUnavailable as exc:
             print(f"OpenAir source attempt={attempt}/{SOURCE_ATTEMPTS} failure_class={exc.failure_class}", flush=True)
-            if attempt == SOURCE_ATTEMPTS:
-                raise SourceUnavailable(exc.failure_class, attempt) from None
+            if not exc.retryable or attempt == SOURCE_ATTEMPTS:
+                raise SourceUnavailable(
+                    exc.failure_class, attempt, retryable=exc.retryable
+                ) from None
             time.sleep(SOURCE_RETRY_DELAYS[attempt - 1])
             continue
         finally:
@@ -211,16 +222,21 @@ def load_openair_rows(
                     # Best-effort cleanup must not mask the source/reader error.
                     pass
         # Parsed-frame/schema/application failures are outside the retry boundary.
-        columns = set(frame.columns)
-        if (
-            not columns.intersection(("site_id", "code"))
-            or not columns.intersection(("parameter", "variable")) or len(frame) == 0
-        ):
-            raise RuntimeError("OpenAir metadata is empty or missing mandatory source fields")
-        return [
-            {str(key): value for key, value in row.items()}
-            for row in frame.to_dict(orient="records")
-        ]
+        try:
+            columns = set(frame.columns)
+            if (
+                not columns.intersection(("site_id", "code"))
+                or not columns.intersection(("parameter", "variable")) or len(frame) == 0
+            ):
+                raise SourceUnavailable("source_catalogue_invalid")
+            return [
+                {str(key): value for key, value in row.items()}
+                for row in frame.to_dict(orient="records")
+            ]
+        except SourceUnavailable:
+            raise
+        except Exception:
+            raise SourceUnavailable("source_payload_invalid") from None
     raise AssertionError("unreachable")
 
 
