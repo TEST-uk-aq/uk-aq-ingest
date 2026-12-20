@@ -1,6 +1,7 @@
 """Narrow process-level classification for retry-exhausted UK-AIR SOS outages."""
 
 import html
+import logging
 import re
 from typing import Any, NoReturn, Optional
 from urllib.parse import SplitResult, urljoin, urlsplit
@@ -13,7 +14,8 @@ from scripts.stations_daily.reference_source import (
 
 
 SOS_UPSTREAM_UNAVAILABLE_EXIT_CODE = 75
-SOS_UPSTREAM_UNAVAILABLE_HTTP_STATUSES = RETRY_HTTP_STATUSES
+SOS_UPSTREAM_UNAVAILABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+PLACEHOLDER_STATION_REFS = {"9999999999"}
 SOS_HTML_INSPECTION_LIMIT = 16384
 
 
@@ -87,14 +89,57 @@ def _origin(parts: SplitResult) -> tuple:
     return parts.scheme, parts.hostname, parts.port if parts.port is not None else 443
 
 
+def daily_source_failure(operation: str, reason: str, *, catalogue: bool = False) -> NoReturn:
+    """Report only caller-supplied operation and fixed validation reasons."""
+    logging.getLogger(__name__).warning(
+        "SOS reference acquisition failed: operation=%s; reason=%s", operation, reason
+    )
+    raise SosUpstreamUnavailableError(
+        "source_catalogue_invalid" if catalogue else "source_payload_invalid",
+        1, retryable=False,
+    )
+
+
+def daily_reference_list(payload: Any, resource: str, *, scoped: bool = False,
+                         station_count: int = 0) -> list:
+    """Distinguish an actual collection from the legacy extractor's empty fallback."""
+    operation = f"/{resource}; scoped={scoped}; stations={station_count}"
+    if isinstance(payload, dict):
+        payload = next(
+            (payload[key] for key in (resource, "data") if isinstance(payload.get(key), list)),
+            None,
+        )
+    if not isinstance(payload, list):
+        daily_source_failure(operation, "expected_json_collection", catalogue=not scoped)
+    if not payload and not scoped:
+        daily_source_failure(operation, "empty_authoritative_collection", catalogue=True)
+    if resource == "timeseries":
+        for index, item in enumerate(payload):
+            if not isinstance(item, dict):
+                daily_source_failure(operation, f"non_object_member; index={index}")
+            ref = item.get("id")
+            if (
+                isinstance(ref, bool) or not isinstance(ref, (str, int))
+                or not ref or not str(ref).strip() or str(ref) != str(ref).strip()
+                or len(str(ref)) > 512
+                or re.search(r"[\x00-\x1f\x7f]", str(ref))
+            ):
+                daily_source_failure(operation, f"invalid_timeseries_id; index={index}")
+            if item.get("label") is not None and not isinstance(item["label"], str):
+                daily_source_failure(operation, f"invalid_timeseries_label; index={index}")
+        if not payload:
+            logging.getLogger(__name__).info("SOS reference acquisition: %s; rows=0", operation)
+    return payload
+
+
 def validate_daily_services(payload: Any, base_url: str) -> list:
     """Validate source service identities before SOS connector metadata is written."""
     if not isinstance(payload, list) or not payload:
-        raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+        daily_source_failure("/services", "invalid_service_identity_or_shape", catalogue=True)
     base = _source_url(base_url)
     if base is None:
         raise ValueError("Unsafe UK-AIR SOS base URL")
-    for service in payload:
+    for index, service in enumerate(payload):
         if (
             not isinstance(service, dict)
             or service.get("id") is None
@@ -104,11 +149,11 @@ def validate_daily_services(payload: Any, base_url: str) -> list:
             or len(str(service.get("id"))) > 256
             or re.search(r"[\s\x00-\x1f\x7f]", str(service.get("id")))
         ):
-            raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+            daily_source_failure("/services", f"invalid_service_id; index={index}", catalogue=True)
         for field in ("label", "name", "serviceUrl", "url"):
             value = service.get(field)
             if value is not None and not isinstance(value, str):
-                raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+                daily_source_failure("/services", f"invalid_service_field; field={field}; index={index}", catalogue=True)
         service_url = service.get("serviceUrl") or service.get("url")
         if service_url:
             target = _source_url(service_url)
@@ -120,13 +165,13 @@ def validate_daily_services(payload: Any, base_url: str) -> list:
 def validate_daily_stations(payload: Any) -> list:
     """Validate the station catalogue rows used for identity and mapping."""
     if not isinstance(payload, list) or not payload:
-        raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
-    for station in payload:
+        daily_source_failure("/stations", "invalid_station_identity_or_shape", catalogue=True)
+    for index, station in enumerate(payload):
         if not isinstance(station, dict):
-            raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+            daily_source_failure("/stations", f"non_object_member; index={index}", catalogue=True)
         props = station.get("properties")
         if props is not None and not isinstance(props, dict):
-            raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+            daily_source_failure("/stations", f"invalid_properties; index={index}", catalogue=True)
         station_ref = station.get("id")
         if station_ref is None and isinstance(props, dict):
             station_ref = props.get("id")
@@ -137,10 +182,10 @@ def validate_daily_stations(payload: Any) -> list:
             or len(str(station_ref)) > 512
             or re.search(r"[\s\x00-\x1f\x7f]", str(station_ref))
         ):
-            raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+            daily_source_failure("/stations", f"invalid_station_id; index={index}", catalogue=True)
         for label in (station.get("label"), props.get("label") if isinstance(props, dict) else None):
             if label is not None and not isinstance(label, str):
-                raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+                daily_source_failure("/stations", f"invalid_station_label; index={index}", catalogue=True)
         raw_service = station.get("service")
         if raw_service is None and isinstance(props, dict):
             raw_service = props.get("service")
@@ -152,14 +197,14 @@ def validate_daily_stations(payload: Any) -> list:
                 or not str(service_ref).strip()
                 or re.search(r"[\s\x00-\x1f\x7f]", str(service_ref))
             ):
-                raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+                daily_source_failure("/stations", f"invalid_station_service; index={index}", catalogue=True)
         elif raw_service is not None and (
             isinstance(raw_service, bool)
             or not isinstance(raw_service, (str, int))
             or not str(raw_service).strip()
             or re.search(r"[\s\x00-\x1f\x7f]", str(raw_service))
         ):
-            raise SosUpstreamUnavailableError("source_catalogue_invalid", 1, retryable=False)
+            daily_source_failure("/stations", f"invalid_station_service; index={index}", catalogue=True)
     return payload
 
 

@@ -37,11 +37,14 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from scripts.ingest_helpers import station_coords, station_in_bbox_or_missing_coords
 from scripts.sos.sos_failure_classification import (
+    PLACEHOLDER_STATION_REFS,
+    RETRY_HTTP_STATUSES,
     SOS_UPSTREAM_UNAVAILABLE_EXIT_CODE,
     SOS_UPSTREAM_UNAVAILABLE_HTTP_STATUSES,
-    SosUnsafeSourceDestinationError,
     SosUpstreamUnavailableError,
     daily_reference_get,
+    daily_reference_list,
+    daily_source_failure,
     invalid_json_unavailability_reason,
     raise_for_retry_exhausted_status,
     raise_for_retry_exhausted_transport,
@@ -68,7 +71,6 @@ SOS_SERVICE_LABEL = (
     or "SOS"
 )
 SOS_CONNECTOR_CODE = "sos"
-PLACEHOLDER_STATION_REFS = {"9999999999"}
 
 UK_BBOX = {
     "west": -11.0,
@@ -264,14 +266,16 @@ class UkAirClient:
         self.session = requests.Session()
         self._invalid_response_isolation_allowed = allow_invalid_response_isolation
         self._daily_reference_isolation = daily_reference_isolation
+        self._reference_writes_started = False
 
     def begin_reference_writes(self) -> None:
         """Permanently close the new isolation path before any write is attempted."""
         self._invalid_response_isolation_allowed = False
-        if not self._daily_reference_isolation:
-            self._daily_reference_isolation = False
+        self._reference_writes_started = True
 
     def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        if self._daily_reference_isolation and self._reference_writes_started:
+            raise RuntimeError("SOS source acquisition attempted after reference writes began")
         url = f"{self.base_url}/{path.lstrip('/')}"
         request_label = self._request_label(path, params)
         for attempt in range(1, self.retries + 1):
@@ -283,6 +287,9 @@ class UkAirClient:
                     )
                 else:
                     resp = self.session.get(url, params=params, timeout=self.timeout)
+            except SosUpstreamUnavailableError as exc:
+                LOG.warning("SOS reference acquisition failed: %s; classification=%s", request_label, exc.failure_class)
+                raise
             except requests.RequestException as exc:
                 if self._daily_reference_isolation:
                     if isinstance(exc, (
@@ -291,9 +298,16 @@ class UkAirClient:
                         requests.exceptions.MissingSchema, requests.exceptions.InvalidHeader,
                     )):
                         raise RuntimeError("UK-AIR SOS TLS/proxy request failure") from None
+                    if not isinstance(exc, (
+                        requests.ConnectionError, requests.Timeout,
+                        requests.exceptions.ChunkedEncodingError,
+                        requests.exceptions.ContentDecodingError,
+                    )):
+                        raise RuntimeError("Unexpected SOS request failure") from None
                     if attempt < self.retries:
                         self._retry_failed(attempt, f"{type(exc).__name__} {request_label}; source transport unavailable")
                         continue
+                    self._retry_failed(attempt, f"{type(exc).__name__} {request_label}; source transport unavailable")
                     raise SosUpstreamUnavailableError(
                         "upstream_timeout" if isinstance(exc, requests.Timeout) else "upstream_connection",
                         attempt,
@@ -311,10 +325,11 @@ class UkAirClient:
             if self._daily_reference_isolation and resp.status_code == 400 and path.rstrip("/").endswith(("stations", "timeseries")):
                 raise requests.HTTPError(response_label, response=resp)
             if self._daily_reference_isolation and resp.status_code != 200:
-                retryable = resp.status_code in SOS_UPSTREAM_UNAVAILABLE_HTTP_STATUSES
+                retryable = resp.status_code in RETRY_HTTP_STATUSES
                 if retryable and attempt < self.retries:
                     self._retry_failed(attempt, f"{response_label}; source response unavailable")
                     continue
+                LOG.warning("SOS reference acquisition failed: %s; attempt=%s", response_label, attempt)
                 raise SosUpstreamUnavailableError(
                     f"http_{resp.status_code}", attempt, retryable=False
                 )
@@ -336,7 +351,7 @@ class UkAirClient:
 
             try:
                 return resp.json()
-            except (ValueError, requests.RequestException):
+            except requests.exceptions.JSONDecodeError:
                 if self._daily_reference_isolation:
                     failure_class = invalid_json_unavailability_reason(
                         resp, base_url=self.base_url, request_url=url
@@ -344,6 +359,11 @@ class UkAirClient:
                     if attempt < self.retries:
                         self._retry_failed(attempt, f"{response_label}; source payload invalid")
                         continue
+                    reason = "empty_body" if not resp.content.strip() else "invalid_json"
+                    self._retry_failed(
+                        attempt, f"{response_label}; classification={failure_class}; "
+                        f"reason={reason}; bytes={len(resp.content)}; redirects={len(resp.history)}",
+                    )
                     raise SosUpstreamUnavailableError(failure_class, attempt) from None
                 reason = invalid_json_unavailability_reason(
                     resp, base_url=self.base_url, request_url=url
@@ -410,7 +430,7 @@ class UkAirClient:
                 data = self.get("/stations", params=params)
                 stations = _extract_list(data, ("stations", "data"))
                 if self._daily_reference_isolation:
-                    stations = validate_daily_stations(stations)
+                    stations = validate_daily_stations(daily_reference_list(data, "stations"))
                 if stations:
                     LOG.info("Fetched %s stations using params=%s", len(stations), params or {})
                 return stations
@@ -432,7 +452,7 @@ class UkAirClient:
         data = self.get("/services")
         services = _extract_list(data, ("services", "data"))
         if self._daily_reference_isolation:
-            return validate_daily_services(services, self.base_url)
+            return validate_daily_services(daily_reference_list(data, "services"), self.base_url)
         return services
 
     def timeseries(
@@ -446,10 +466,8 @@ class UkAirClient:
         try:
             data = self.get("/timeseries", params=params)
             series = _extract_list(data, ("timeseries", "data"))
-            if self._daily_reference_isolation and (
-                not series or any(not isinstance(item, dict) or not item.get("id") for item in series)
-            ):
-                raise SosUpstreamUnavailableError("source_payload_invalid", 1, retryable=False)
+            if self._daily_reference_isolation:
+                series = daily_reference_list(data, "timeseries", scoped=True, station_count=len(station_ids))
             return series
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 400 and service_ref:
@@ -463,14 +481,11 @@ class UkAirClient:
                         ) from None
                     raise
                 series = _extract_list(data, ("timeseries", "data"))
-                if self._daily_reference_isolation and (
-                    not series
-                    or any(not isinstance(item, dict) or not item.get("id") for item in series)
-                ):
-                    raise SosUpstreamUnavailableError(
-                        "source_payload_invalid", 1, retryable=False
-                    )
+                if self._daily_reference_isolation:
+                    series = daily_reference_list(data, "timeseries", scoped=True, station_count=len(station_ids))
                 return series
+            if self._daily_reference_isolation and exc.response is not None:
+                raise SosUpstreamUnavailableError(f"http_{exc.response.status_code}", 1, retryable=False) from None
             raise
 
 
@@ -1552,43 +1567,39 @@ def main() -> None:
     if not stations:
         LOG.warning("No stations returned from UK-AIR SOS.")
 
-    try:
-        filtered = (
-            stations
-            if args.no_filter
-            else [s for s in stations if station_in_bbox_or_missing_coords(s, UK_BBOX)]
+    filtered = (
+        stations
+        if args.no_filter
+        else [s for s in stations if station_in_bbox_or_missing_coords(s, UK_BBOX)]
+    )
+    placeholder_stations = [
+        station for station in filtered if _is_placeholder_station_ref(_resolve_station_ref(station))
+    ]
+    if placeholder_stations:
+        LOG.warning(
+            "Skipping %s placeholder station(s) with refs=%s",
+            len(placeholder_stations),
+            ", ".join(sorted({str(_resolve_station_ref(station)) for station in placeholder_stations})),
         )
-        placeholder_stations = [
-            station for station in filtered if _is_placeholder_station_ref(_resolve_station_ref(station))
-        ]
-        if placeholder_stations:
-            LOG.warning(
-                "Skipping %s placeholder station(s) with refs=%s",
-                len(placeholder_stations),
-                ", ".join(sorted({str(_resolve_station_ref(station)) for station in placeholder_stations})),
-            )
-            filtered = [
-                station
-                for station in filtered
-                if not _is_placeholder_station_ref(_resolve_station_ref(station))
-            ]
-        missing_coords = sum(
-            1
+        filtered = [
+            station
             for station in filtered
-            if station_coords(station, bbox=UK_BBOX) == (None, None)
-        )
-    except (SosUpstreamUnavailableError, SosUnsafeSourceDestinationError):
-        raise
-    except Exception:
-        if not args.daily_stations_isolate_source_failure:
-            raise
-        raise SosUpstreamUnavailableError("source_payload_invalid", 1, retryable=False) from None
+            if not _is_placeholder_station_ref(_resolve_station_ref(station))
+        ]
+    missing_coords = sum(
+        1
+        for station in filtered
+        if station_coords(station, bbox=UK_BBOX) == (None, None)
+    )
     LOG.info(
         "Stations total=%s, uk_filtered=%s (missing coords=%s)",
         len(stations),
         len(filtered),
         missing_coords,
     )
+
+    if args.daily_stations_isolate_source_failure and not filtered:
+        daily_source_failure("/stations", "no_eligible_catalogue_stations", catalogue=True)
 
     station_service_ref_map: Dict[str, str] = {}
     if args.service_ref_from_timeseries:
@@ -1598,16 +1609,9 @@ def main() -> None:
             if s.get("id") or (s.get("properties") or {}).get("id")
         ]
         service_refs = [svc.get("id") for svc in services if svc.get("id")]
-        try:
-            station_service_ref_map = _station_service_map_from_timeseries(
-                client, station_ids, service_refs, args.metadata_batch_size
-            )
-        except (SosUpstreamUnavailableError, SosUnsafeSourceDestinationError):
-            raise
-        except Exception:
-            if not args.daily_stations_isolate_source_failure:
-                raise
-            raise SosUpstreamUnavailableError("source_payload_invalid", 1, retryable=False) from None
+        station_service_ref_map = _station_service_map_from_timeseries(
+            client, station_ids, service_refs, args.metadata_batch_size
+        )
         LOG.info("Resolved service ref from timeseries for %s stations.", len(station_service_ref_map))
 
     phenomena: Dict[str, Dict[str, Any]] = {}
@@ -1619,22 +1623,17 @@ def main() -> None:
             for s in filtered
             if s.get("id") or (s.get("properties") or {}).get("id")
         ]
-        try:
-            for chunk in _chunked(station_ids, args.metadata_batch_size):
+        for batch, chunk in enumerate(_chunked(station_ids, args.metadata_batch_size), 1):
+            try:
                 series = client.timeseries(chunk, service_ref=default_service_ref)
-                for ts in series:
-                    _collect_reference(phenomena, ts.get("phenomenon"))
-                    _collect_reference(procedures, ts.get("procedure"))
-                    _collect_reference(offerings, ts.get("offering"))
-        except (SosUpstreamUnavailableError, SosUnsafeSourceDestinationError):
-            raise
-        except Exception:
-            if not args.daily_stations_isolate_source_failure:
+            except SosUpstreamUnavailableError:
+                if args.daily_stations_isolate_source_failure:
+                    LOG.warning("SOS station metadata acquisition failed: batch=%s; stations=%s", batch, len(chunk))
                 raise
-            raise SosUpstreamUnavailableError(
-                "source_payload_invalid", 1, retryable=False
-            ) from None
-
+            for ts in series:
+                _collect_reference(phenomena, ts.get("phenomenon"))
+                _collect_reference(procedures, ts.get("procedure"))
+                _collect_reference(offerings, ts.get("offering"))
     writer: Optional[SupabaseWriter] = None
     if args.to_supabase:
         writer = SupabaseWriter()
@@ -1805,4 +1804,9 @@ if __name__ == "__main__":
             if "--daily-stations-isolate-source-failure" in sys.argv
             else SOS_UPSTREAM_UNAVAILABLE_EXIT_CODE
         )
-        raise SystemExit(code) from exc
+        raise SystemExit(code) from None
+    except Exception as exc:
+        if "--daily-stations-isolate-source-failure" not in sys.argv:
+            raise
+        LOG.error("Fatal SOS reference failure (%s); isolation denied.", type(exc).__name__)
+        raise SystemExit(2) from None

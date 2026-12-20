@@ -5,7 +5,7 @@ from pathlib import Path
 
 SOURCE = Path("scripts/sos/sos_ingest.py")
 TEST = Path("tests/test_sos_station_identity.py")
-EXPECTED_BLOB_SHA = "18ea015e96ba3ea8f40d2d4bae36111d32d8f632"
+EXPECTED_BLOB_SHA = "6a0df43cc74598382f7f96e3001fb7b7174f34f3"
 
 
 def git_blob_sha(text: str) -> str:
@@ -194,62 +194,6 @@ source = replace_once(
     "conditionally write station ownership",
 )
 
-source = replace_once(
-    source,
-    '''    def discover_timeseries(
-        self,
-        connector: ConnectorContext,
-        station_refs: Optional[Sequence[str]],
-        pollutants: Optional[Sequence[str]],
-        batch_size: Optional[int],
-        sample_count: int,
-    ) -> List[Dict[str, Any]]:''',
-    '''    def discover_timeseries(
-        self,
-        connector: ConnectorContext,
-        station_refs: Optional[Sequence[str]],
-        pollutants: Optional[Sequence[str]],
-        batch_size: Optional[int],
-        sample_count: int,
-        catalogue_station_refs: Optional[Sequence[str]] = None,
-    ) -> List[Dict[str, Any]]:''',
-    "catalogue station refs argument",
-)
-
-source = replace_once(
-    source,
-    '''        station_refs_to_map: List[str] = []
-        if station_refs is not None:
-            station_refs_to_map = [
-                str(station_ref) for station_ref in station_refs if station_ref is not None
-            ]
-        else:
-            for ts in filtered:
-                station_value = _extract_station_ref(ts)
-                if station_value is not None:
-                    station_refs_to_map.append(str(station_value))
-        station_refs_to_map = list(dict.fromkeys(station_refs_to_map))''',
-    '''        trusted_station_refs = (
-            catalogue_station_refs
-            if self.client._daily_reference_isolation
-            and catalogue_station_refs is not None
-            else station_refs
-        )
-        station_refs_to_map = list(dict.fromkeys(
-            str(station_ref)
-            for station_ref in (trusted_station_refs or [])
-            if station_ref is not None and str(station_ref).strip()
-        ))
-        station_refs_to_map.extend(
-            str(station_ref)
-            for ts in filtered
-            for station_ref in [_extract_station_ref(ts)]
-            if station_ref is not None and str(station_ref).strip()
-        )
-        station_refs_to_map = list(dict.fromkeys(station_refs_to_map))''',
-    "trusted catalogue station refs",
-)
-
 start = source.index('''        station_index = self.writer.get_station_geometry_index(
             connector.id,
             connector.service_ref,
@@ -268,20 +212,6 @@ old_block = source[start:end + len('''        station_label_map, station_geometr
             connector.id, connector.service_ref
         )''')]
 source = source.replace(old_block, replacement, 1)
-
-source = replace_once(
-    source,
-    '''            pollutants,
-            batch_size,
-            args.sample_timeseries,
-        )''',
-    '''            pollutants,
-            batch_size,
-            args.sample_timeseries,
-            catalogue_station_refs=station_refs,
-        )''',
-    "main catalogue station refs",
-)
 
 source = replace_once(
     source,
