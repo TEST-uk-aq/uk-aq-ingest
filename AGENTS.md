@@ -184,3 +184,24 @@ Follow `system_docs/overnight_development/contract.md#delegation-efficiency-and-
 - After launch, use the existing blocking `job_wait` mechanism, normally with a 1,800-second timeout. Do not parallel-poll while it is active. If it returns while the job is still running, inspect status once and continue the bounded wait as appropriate.
 - Preserve single-writer checkout ownership; do not duplicate delegated work. Independently review Luna's handover and investigate only specific outstanding evidence gaps.
 - Do not automatically increase reasoning effort or turn limits after an unsuccessful delegated job. Report actual delegation outcomes and measured usage when available; do not invent savings.
+
+
+## ProjMem and Development Tracker
+
+**ProjMem project ID:** `uk-aq`
+
+Use ProjMem when its MCP server is available, regardless of the coding agent or client being used.
+
+- At the start of development tasks, retrieve the relevant project and repository context using `memory_brief`.
+- Use `memory_tracker` to retrieve relevant Development Tracker tasks, `memory_search` for additional context and `memory_get` for individual records.
+- Maintain existing task records using `memory_save` whenever meaningful progress, decisions, blockers, validation results or next actions change.
+- Add agreed new tasks and update relevant task records before concluding development work or handing over to another agent.
+- Update existing records rather than creating duplicate tasks. The Development Tracker index is generated from individual task records.
+- Distinguish planning, implementation, structural validation, TEST deployment, TEST operational acceptance, LIVE promotion and LIVE operational verification.
+- Never mark tasks complete without appropriate evidence.
+- Distinguish verified findings, operator-reported outcomes and unverified assumptions.
+- Record relevant commit references, workflow runs, dependencies, outstanding issues and next actions where available.
+- ProjMem supplements but never overrides authoritative System Docs contracts, repository code or operational evidence.
+- Never store credentials, secret values or sensitive configuration values. Explicitly non-sensitive configuration references may be retained with clear TEST/LIVE attribution, subject to the System Docs confidentiality policy.
+- ProjMem access does not grant authority to modify application code, deploy services or perform LIVE operations.
+- If ProjMem is unavailable or an update fails, explicitly report this in the handover. Never claim an unsuccessful update succeeded.
