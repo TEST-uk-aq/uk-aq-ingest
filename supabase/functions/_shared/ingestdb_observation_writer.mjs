@@ -187,7 +187,8 @@ export function classifyIngestDbObservationWriteFailure(error) {
   }
   if (
     (code &&
-      (code === "CONNECT_TIMEOUT" || /^08/.test(code) ||
+      (code === "CONNECT_TIMEOUT" || code === "UK_AQ_CLIENT_TIMEOUT" ||
+        /^08/.test(code) ||
         ["57P01", "57P02", "57P03"].includes(code))) ||
     /connection (?:terminated|reset|closed|refused)|econnreset|socket hang up|temporary network|network error|network request failed|fetch failed|error sending request|postgrest request timed out|request timed out|operation was aborted|aborterror/i
       .test(message)

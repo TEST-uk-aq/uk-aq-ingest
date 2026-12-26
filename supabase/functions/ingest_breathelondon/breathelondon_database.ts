@@ -272,6 +272,8 @@ export function installCommunitiesOptimisedDatabaseClientFactory(
 }
 
 class ClientOperationTimeoutError extends Error {
+  readonly code = "UK_AQ_CLIENT_TIMEOUT";
+
   constructor(message: string) {
     super(message);
     this.name = "ClientOperationTimeoutError";
