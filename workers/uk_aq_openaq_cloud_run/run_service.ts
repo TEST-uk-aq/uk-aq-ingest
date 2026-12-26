@@ -51,6 +51,8 @@ async function runJob(
   if (currentTaskName) {
     childEnv.OPENAQ_CURRENT_TASK_NAME = currentTaskName;
   }
+  const spawnStartedMs = performance.now();
+  childEnv.OPENAQ_SPAWNED_AT_MS = String(performance.timeOrigin + spawnStartedMs);
   const child = new Deno.Command("deno", {
     args: [
       "run",
@@ -65,7 +67,17 @@ async function runJob(
     stdout: "inherit",
     stderr: "inherit",
   }).spawn();
-  return await child.status;
+  const status = await child.status;
+  console.log(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      connector_code: (Deno.env.get("OPENAQ_CONNECTOR_CODE") || "openaq").trim(),
+      message: "child_timing",
+      child_total_ms: Math.round(performance.now() - spawnStartedMs),
+      exit_code: status.code,
+    }),
+  );
+  return status;
 }
 
 serve(async (req: Request) => {

@@ -1243,6 +1243,69 @@ function logSummary(message: string, details: Record<string, unknown>): void {
   );
 }
 
+type RunStage =
+  | "connector_load_claim"
+  | "payload_build"
+  | "server_wait"
+  | "ingest_request"
+  | "post_ingest"
+  | "server_shutdown"
+  | "next_check";
+
+const runStageMs: Record<`${RunStage}_ms`, number | null> = {
+  connector_load_claim_ms: null,
+  payload_build_ms: null,
+  server_wait_ms: null,
+  ingest_request_ms: null,
+  post_ingest_ms: null,
+  server_shutdown_ms: null,
+  next_check_ms: null,
+};
+let activeStage: RunStage | null = null;
+let activeStageStartedMs = 0;
+let mainStartedMs = 0;
+let startupMs: number | null = null;
+let timingRunStatus: string | null = null;
+let timingSkipReason: string | null = null;
+
+function startRunTiming(): void {
+  mainStartedMs = performance.now();
+  // Parent and child clocks are only comparable once offset by timeOrigin.
+  const spawnedAtMs = Number(Deno.env.get("OPENAQ_SPAWNED_AT_MS") || "");
+  startupMs = spawnedAtMs > 0
+    ? Math.round(performance.timeOrigin + mainStartedMs - spawnedAtMs)
+    : null;
+}
+
+// Closes the active stage, if any, and starts the next one.
+function enterStage(stage: RunStage | null): void {
+  const nowMs = performance.now();
+  if (activeStage) {
+    const key = `${activeStage}_ms` as const;
+    runStageMs[key] = (runStageMs[key] ?? 0) +
+      Math.round(nowMs - activeStageStartedMs);
+  }
+  activeStage = stage;
+  activeStageStartedMs = nowMs;
+}
+
+function markSkipped(reason: string): void {
+  timingRunStatus = "skipped";
+  timingSkipReason = reason;
+}
+
+function logRunTiming(failed: boolean): void {
+  enterStage(null);
+  logSummary("run_timing", {
+    trigger_mode: OPENAQ_TRIGGER_MODE,
+    run_status: failed ? "failed" : timingRunStatus,
+    skip_reason: timingSkipReason,
+    startup_ms: startupMs,
+    ...runStageMs,
+    total_ms: Math.round(performance.now() - mainStartedMs),
+  });
+}
+
 async function runIngestOnce(
   payload: Record<string, unknown>,
 ): Promise<IngestResponse> {
@@ -1935,13 +1998,17 @@ async function recordSkippedRun(
 }
 
 async function main(): Promise<void> {
+  startRunTiming();
+  enterStage("connector_load_claim");
   const now = new Date();
   const runStartedAtIso = now.toISOString();
   const connector = await loadConnector();
   const eligibility = evaluateEligibility(connector, now);
   if (!eligibility.eligible) {
+    markSkipped(eligibility.reason);
     const connectorId = toIntegerOrNull(connector?.id);
     if (eligibility.reason === "poll_disabled" && connectorId !== null) {
+      enterStage("post_ingest");
       await recordSkippedRun(
         connectorId,
         runStartedAtIso,
@@ -1989,6 +2056,7 @@ async function main(): Promise<void> {
       latestRunAt &&
       now.getTime() - latestRunAt.getTime() <= lookbackMs
     ) {
+      markSkipped("safety_noop_recent_run");
       logSummary("safety_noop_recent_run", {
         trigger_mode: OPENAQ_TRIGGER_MODE,
         lookback_minutes: OPENAQ_SAFETY_SUCCESS_LOOKBACK_MINUTES,
@@ -2011,6 +2079,7 @@ async function main(): Promise<void> {
 
   const claim = await claimConnector(runStartedAtIso);
   if (!claim || claim.claimed !== true) {
+    markSkipped("claim_not_acquired");
     logSummary("skipped", {
       reason: "claim_not_acquired",
       trigger_mode: OPENAQ_TRIGGER_MODE,
@@ -2026,6 +2095,7 @@ async function main(): Promise<void> {
     connectorId = await resolveConnectorId(null);
   }
 
+  enterStage("payload_build");
   const normalMaxRequestsPerRun = getMaxRequestsPerRun(connector);
 
   let hourlyBudget: OpenAQHourlyBudgetState = {
@@ -2056,6 +2126,8 @@ async function main(): Promise<void> {
       hourlyBudget.providerBudgetResetAt,
       now.getTime(),
     );
+    markSkipped("hourly_budget_wait");
+    enterStage("post_ingest");
     await recordSkippedRun(
       connectorId,
       runStartedAtIso,
@@ -2073,6 +2145,7 @@ async function main(): Promise<void> {
         hourly_budget_wait_until: budgetWaitUntil,
       },
     );
+    enterStage("next_check");
     await scheduleNextCheck(
       connectorId,
       "hourly_budget_wait",
@@ -2101,7 +2174,10 @@ async function main(): Promise<void> {
     normalMaxRequestsPerRun,
   );
   if (!payloadPlan.stationRows.length) {
+    markSkipped("no_station_refs");
+    enterStage("post_ingest");
     await recordSkippedRun(connectorId, runStartedAtIso, "no_station_refs");
+    enterStage("next_check");
     await scheduleNextCheck(
       connectorId,
       "no_station_refs",
@@ -2142,6 +2218,7 @@ async function main(): Promise<void> {
     station_refs_count: payloadPlan.stationRows.length,
   });
 
+  enterStage("server_wait");
   const server = new Deno.Command("deno", {
     args: [
       "run",
@@ -2169,8 +2246,11 @@ async function main(): Promise<void> {
   try {
     try {
       await waitForServer(`http://127.0.0.1:${PORT}/`);
+      enterStage("ingest_request");
       ingestResponse = await runIngestOnce(payloadPlan.payload);
+      enterStage("post_ingest");
     } catch (error) {
+      enterStage("post_ingest");
       const errorMessage = shortError(error);
       const runEndedAtIso = new Date().toISOString();
       if (connectorId === null) {
@@ -2268,6 +2348,9 @@ async function main(): Promise<void> {
         summary.runMessage,
       );
     }
+
+    timingRunStatus = runStatus;
+    timingSkipReason = runStatus === "skipped" ? summary.runMessage : null;
 
     await insertRunRow(
       connectorId,
@@ -2375,6 +2458,7 @@ async function main(): Promise<void> {
       suppress_scheduling_reason: suppressSchedulingReason,
     });
   } finally {
+    enterStage("server_shutdown");
     try {
       server.kill("SIGTERM");
     } catch (error) {
@@ -2384,14 +2468,20 @@ async function main(): Promise<void> {
         error: message,
       });
     }
+    let shutdownTimerId: number | undefined;
     try {
       await Promise.race([
         server.status,
-        new Promise((resolve) => setTimeout(resolve, 5000)),
+        new Promise((resolve) => {
+          shutdownTimerId = setTimeout(resolve, 5000);
+        }),
       ]);
     } catch {
       // Ignore shutdown race.
+    } finally {
+      clearTimeout(shutdownTimerId);
     }
+    enterStage(null);
 
     if (suppressScheduling) {
       logSummary("task_schedule_skipped", {
@@ -2400,6 +2490,7 @@ async function main(): Promise<void> {
         reason: suppressSchedulingReason ?? "suppressed",
       });
     } else {
+      enterStage("next_check");
       try {
         await scheduleNextCheck(
           connectorId,
@@ -2424,7 +2515,8 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error) => {
+main().then(() => logRunTiming(false)).catch((error) => {
+  logRunTiming(true);
   const message = error instanceof Error ? error.message : String(error);
   logSummary("failure", { error: message, trigger_mode: OPENAQ_TRIGGER_MODE });
   Deno.exit(1);

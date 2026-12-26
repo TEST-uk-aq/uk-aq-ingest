@@ -60,6 +60,8 @@ async function runJob(
   if (currentTaskName) {
     childEnv.SOS_CURRENT_TASK_NAME = currentTaskName;
   }
+  const spawnStartedMs = performance.now();
+  childEnv.SOS_SPAWNED_AT_MS = String(performance.timeOrigin + spawnStartedMs);
   const child = new Deno.Command("deno", {
     args: [
       "run",
@@ -74,7 +76,17 @@ async function runJob(
     stdout: "inherit",
     stderr: "inherit",
   }).spawn();
-  return await child.status;
+  const status = await child.status;
+  console.log(
+    JSON.stringify({
+      ts: new Date().toISOString(),
+      connector_code: (Deno.env.get("SOS_CONNECTOR_CODE") || "sos").trim(),
+      message: "child_timing",
+      child_total_ms: Math.round(performance.now() - spawnStartedMs),
+      exit_code: status.code,
+    }),
+  );
+  return status;
 }
 
 async function readChildResult(

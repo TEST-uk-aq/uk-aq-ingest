@@ -1237,6 +1237,66 @@ async function writeChildResult(result: SosCloudRunChildResult): Promise<void> {
   await Deno.writeTextFile(SOS_RUN_RESULT_PATH, JSON.stringify(result));
 }
 
+type RunStage =
+  | "connector_load_claim"
+  | "payload_build"
+  | "server_wait"
+  | "ingest_request"
+  | "post_ingest"
+  | "server_shutdown";
+
+const runStageMs: Record<`${RunStage}_ms`, number | null> = {
+  connector_load_claim_ms: null,
+  payload_build_ms: null,
+  server_wait_ms: null,
+  ingest_request_ms: null,
+  post_ingest_ms: null,
+  server_shutdown_ms: null,
+};
+let activeStage: RunStage | null = null;
+let activeStageStartedMs = 0;
+let mainStartedMs = 0;
+let startupMs: number | null = null;
+let timingRunStatus: string | null = null;
+let timingSkipReason: string | null = null;
+
+function startRunTiming(): void {
+  mainStartedMs = performance.now();
+  // Parent and child clocks are only comparable once offset by timeOrigin.
+  const spawnedAtMs = Number(Deno.env.get("SOS_SPAWNED_AT_MS") || "");
+  startupMs = spawnedAtMs > 0
+    ? Math.round(performance.timeOrigin + mainStartedMs - spawnedAtMs)
+    : null;
+}
+
+// Closes the active stage, if any, and starts the next one.
+function enterStage(stage: RunStage | null): void {
+  const nowMs = performance.now();
+  if (activeStage) {
+    const key = `${activeStage}_ms` as const;
+    runStageMs[key] = (runStageMs[key] ?? 0) +
+      Math.round(nowMs - activeStageStartedMs);
+  }
+  activeStage = stage;
+  activeStageStartedMs = nowMs;
+}
+
+function markSkipped(reason: string): void {
+  timingRunStatus = "skipped";
+  timingSkipReason = reason;
+}
+
+function logRunTiming(failed: boolean): void {
+  enterStage(null);
+  logSummary("run_timing", {
+    run_status: failed ? "failed" : timingRunStatus,
+    skip_reason: timingSkipReason,
+    startup_ms: startupMs,
+    ...runStageMs,
+    total_ms: Math.round(performance.now() - mainStartedMs),
+  });
+}
+
 async function runIngestOnce(
   payload: Record<string, unknown>,
 ): Promise<IngestResponse> {
@@ -1512,12 +1572,15 @@ async function recordSkippedRun(
 }
 
 async function main(): Promise<void> {
+  startRunTiming();
+  enterStage("connector_load_claim");
   const now = new Date();
   const runStartedAtIso = now.toISOString();
   const connector = await loadConnector();
   recoverySosBaseUrl = toStringOrNull(connector?.service_url) ?? recoverySosBaseUrl;
   const due = evaluateDue(connector, now);
   if (!due.due) {
+    markSkipped(due.reason);
     await writeChildResult(
       buildSosCloudRunSkippedResult(
         due.reason,
@@ -1536,6 +1599,7 @@ async function main(): Promise<void> {
 
   const claim = await claimConnector(runStartedAtIso);
   if (!claim || claim.claimed !== true) {
+    markSkipped("claim_not_acquired");
     await writeChildResult(
       buildSosCloudRunSkippedResult(
         "claim_not_acquired",
@@ -1561,15 +1625,19 @@ async function main(): Promise<void> {
   let ingestResponse: IngestResponse | null = null;
 
   try {
+    enterStage("payload_build");
     const payloadPlan = await buildIngestPayload(connector);
 
     if (!payloadPlan.stationRows.length) {
+      markSkipped("no_station_refs");
+      enterStage("post_ingest");
       const skippedResult = await recordSkippedRun(
         connectorId,
         runStartedAtIso,
         "no_station_refs",
         0,
       );
+      timingRunStatus = String(skippedResult.payload.run_status);
       await writeChildResult(skippedResult);
       logSummary("skipped", {
         reason: "no_station_refs",
@@ -1581,12 +1649,15 @@ async function main(): Promise<void> {
     }
 
     if (!payloadPlan.timeseriesIds.length) {
+      markSkipped("no_timeseries_ids");
+      enterStage("post_ingest");
       const skippedResult = await recordSkippedRun(
         connectorId,
         runStartedAtIso,
         "no_timeseries_ids",
         payloadPlan.stationRows.length,
       );
+      timingRunStatus = String(skippedResult.payload.run_status);
       await writeChildResult(skippedResult);
       logSummary("skipped", {
         reason: "no_timeseries_ids",
@@ -1617,6 +1688,7 @@ async function main(): Promise<void> {
       selectedStationIds,
     );
 
+    enterStage("server_wait");
     server = new Deno.Command("deno", {
       args: [
         "run",
@@ -1636,7 +1708,9 @@ async function main(): Promise<void> {
     }).spawn();
 
     await waitForServer(`http://127.0.0.1:${PORT}/`);
+    enterStage("ingest_request");
     ingestResponse = await runIngestOnce(payloadPlan.payload);
+    enterStage("post_ingest");
     if (isCompletedSosChildResponse(ingestResponse)) {
       await appendRecentRecovery(connectorId, runStartedAtIso, ingestResponse);
     }
@@ -1731,6 +1805,8 @@ async function main(): Promise<void> {
       );
     }
 
+    timingRunStatus = runStatus;
+    timingSkipReason = runStatus === "skipped" ? runMessage : null;
     await writeChildResult(childResult);
 
     logSummary("completed", {
@@ -1747,6 +1823,7 @@ async function main(): Promise<void> {
       recognized_dependency_failure: recognizedDependencyFailure,
     });
   } catch (error) {
+    enterStage("post_ingest");
     const errorMessage = shortError(error);
     const runEndedAtIso = new Date().toISOString();
     try {
@@ -1781,20 +1858,28 @@ async function main(): Promise<void> {
 
     throw error;
   } finally {
+    // No server means no shutdown stage to report.
+    enterStage(server ? "server_shutdown" : null);
     try {
       server?.kill("SIGTERM");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       logSummary("server_kill_failed", { error: message });
     }
+    let shutdownTimerId: number | undefined;
     try {
       await Promise.race([
         server?.status ?? Promise.resolve(undefined),
-        new Promise((resolve) => setTimeout(resolve, 5000)),
+        new Promise((resolve) => {
+          shutdownTimerId = setTimeout(resolve, 5000);
+        }),
       ]);
     } catch {
       // Ignore shutdown race.
+    } finally {
+      clearTimeout(shutdownTimerId);
     }
+    enterStage(null);
   }
 
   if (!ingestResponse) {
@@ -1803,8 +1888,10 @@ async function main(): Promise<void> {
 }
 
 main().then(async () => {
+  logRunTiming(false);
   await flushServiceEgressMetrics();
 }).catch(async (error) => {
+  logRunTiming(true);
   await flushServiceEgressMetrics();
   const message = error instanceof Error ? error.message : String(error);
   logSummary("failure", { error: message });
