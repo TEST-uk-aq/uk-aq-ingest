@@ -28,10 +28,6 @@ jobs:
           test -n "${SUPABASE_URL:-}"
           test "${UK_AQ_ENV_NAME:-}" = "TEST"
           test -n "${SUPABASE_PROJECT_REF:-}"
-          if [[ ! "${SB_UK_AQ_CRON_SECRET:-}" =~ [^[:space:]] ]]; then
-            echo "SB_UK_AQ_CRON_SECRET must be configured" >&2
-            exit 1
-          fi
           if ! [[ "${INGESTDB_RETENTION_DAYS:-}" =~ ^[1-9][0-9]*$ ]] || [ "${INGESTDB_RETENTION_DAYS}" -lt 2 ]; then
             echo "INGESTDB_RETENTION_DAYS must be at least 2" >&2
             exit 1
@@ -45,8 +41,6 @@ jobs:
             echo "SUPABASE_URL and SUPABASE_PROJECT_REF disagree" >&2
             exit 1
           fi
-          supabase secrets set --project-ref "${PROJECT_REF}" \
-            INGESTDB_RETENTION_DAYS="${INGESTDB_RETENTION_DAYS}" \
-            SB_UK_AQ_CRON_SECRET="${SB_UK_AQ_CRON_SECRET}"
+          python3 scripts/uk_aq_set_edge_secrets.py "$PROJECT_REF" INGESTDB_RETENTION_DAYS
           supabase functions deploy ingest_sensorcommunity \
-            --project-ref "${PROJECT_REF}" --no-verify-jwt
+            --project-ref "${PROJECT_REF}" --no-verify-jwt --yes

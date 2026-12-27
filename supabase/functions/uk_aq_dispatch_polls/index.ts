@@ -534,8 +534,8 @@ async function resolveLastObservedAt(
 }
 
 function requireCronSecret(req: Request): Response | null {
-  if (!SB_UK_AQ_CRON_SECRET) {
-    return null;
+  if (!SB_UK_AQ_CRON_SECRET.trim()) {
+    return new Response("Cron authentication is not configured", { status: 503 });
   }
   const header = req.headers.get("x-cron-secret");
   if (!header || header !== SB_UK_AQ_CRON_SECRET) {
@@ -1333,9 +1333,7 @@ async function callEdgeFunction(
   if (isLikelyJwt(authKey)) {
     headers["Authorization"] = `Bearer ${authKey}`;
   }
-  if (SB_UK_AQ_CRON_SECRET) {
-    headers["X-Cron-Secret"] = SB_UK_AQ_CRON_SECRET;
-  }
+  headers["X-Cron-Secret"] = SB_UK_AQ_CRON_SECRET;
   const remainingMs = getDispatchRemainingMs(dispatchStartedAtMs);
   if (remainingMs < MIN_EDGE_CALL_TIMEOUT_MS) {
     return {
@@ -1357,7 +1355,6 @@ async function callEdgeFunction(
     path,
     timeout_ms: timeoutMs,
     remaining_budget_ms: remainingMs,
-    cron_auth_configured: Boolean(SB_UK_AQ_CRON_SECRET),
     auth_key_source: SB_PUBLISHABLE_DEFAULT_KEY
       ? "publishable"
       : "service_role",
@@ -1440,8 +1437,7 @@ serve(async (req) => {
     }, 500);
   }
 
-  console.log("uk_aq_dispatch_polls auth mode", {
-    cron_auth_configured: Boolean(SB_UK_AQ_CRON_SECRET),
+  console.log("uk_aq_dispatch_polls dispatch mode", {
     dispatch_mode: dispatchMode,
   });
   if (DISPATCH_EFFECTIVE_SHUTDOWN_BUFFER_MS !== DISPATCH_SHUTDOWN_BUFFER_MS) {

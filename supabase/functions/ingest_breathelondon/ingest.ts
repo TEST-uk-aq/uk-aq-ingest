@@ -295,14 +295,11 @@ function postgrestHeaders(prefer?: string, schema = UK_AQ_CORE_SCHEMA): Record<s
 }
 
 export function requireCronSecret(req: Request): Response | null {
-  if (!SB_UK_AQ_CRON_SECRET) {
-    return null;
+  if (!SB_UK_AQ_CRON_SECRET.trim()) {
+    return new Response("Cron authentication is not configured", { status: 503 });
   }
   const header = req.headers.get("x-cron-secret");
   if (!header || header !== SB_UK_AQ_CRON_SECRET) {
-    console.warn("cron_secret_mismatch", {
-      cron_auth_configured: Boolean(SB_UK_AQ_CRON_SECRET),
-    });
     return new Response("Unauthorized", { status: 401 });
   }
   return null;
@@ -1948,17 +1945,16 @@ export async function handleCommunitiesRequest(
   req: Request,
   segment?: CommunitiesSegment,
 ): Promise<Response> {
-  console.log("ingest_blondon_communities request", {
-    method: req.method,
-    cron_auth_configured: Boolean(SB_UK_AQ_CRON_SECRET),
-  });
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
   }
+  // Only the private Durable Object supplies a segment as an in-process argument.
   const authResponse = segment ? null : requireCronSecret(req);
   if (authResponse) {
     return authResponse;
   }
+
+  console.log("ingest_blondon_communities request", { method: req.method });
 
   return await withPerformanceDiagnostics(async () => {
   setDatabaseTransactionMode(BLONDON_COMMUNITIES_DB_TRANSACTION_MODE);

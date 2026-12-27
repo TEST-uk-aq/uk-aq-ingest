@@ -91,7 +91,9 @@ const PORT = parsePositiveInt(
 const REQUEST_PAYLOAD_RAW = (Deno.env.get("SOS_REQUEST_PAYLOAD") ||
   "{}").trim();
 const REQUEST_PAYLOAD_OVERRIDES = parseRequestPayload(REQUEST_PAYLOAD_RAW);
-const CRON_SECRET = (Deno.env.get("SB_UK_AQ_CRON_SECRET") || "").trim();
+// The private child requires authentication even without a deployed Edge secret.
+const CRON_SECRET = (Deno.env.get("SB_UK_AQ_CRON_SECRET") || "").trim() ||
+  crypto.randomUUID() + crypto.randomUUID();
 const SOS_INGEST_SCRIPT_PATH =
   (Deno.env.get("SOS_INGEST_SCRIPT_PATH") ||
     "/app/runtime/ingest_sos/index.ts").trim();
@@ -1302,10 +1304,8 @@ async function runIngestOnce(
 ): Promise<IngestResponse> {
   const headers: HeadersInit = {
     "content-type": "application/json",
+    "x-cron-secret": CRON_SECRET,
   };
-  if (CRON_SECRET) {
-    headers["x-cron-secret"] = CRON_SECRET;
-  }
   const response = await fetch(`http://127.0.0.1:${PORT}/`, {
     method: "POST",
     headers,
@@ -1700,6 +1700,7 @@ async function main(): Promise<void> {
       ],
       env: {
         ...Deno.env.toObject(),
+        SB_UK_AQ_CRON_SECRET: CRON_SECRET,
         SOS_DROPBOX_UPLOAD_SOURCE: "cloud_run",
         SOS_MAX_RUNTIME_SECONDS: String(MAX_RUNTIME_SECONDS),
       },

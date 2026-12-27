@@ -42,7 +42,9 @@ const PORT = parsePositiveInt(
 const REQUEST_PAYLOAD_RAW = (Deno.env.get("OPENAQ_REQUEST_PAYLOAD") || "{}")
   .trim();
 const REQUEST_PAYLOAD_OVERRIDES = parseRequestPayload(REQUEST_PAYLOAD_RAW);
-const CRON_SECRET = (Deno.env.get("SB_UK_AQ_CRON_SECRET") || "").trim();
+// The private child requires authentication even without a deployed Edge secret.
+const CRON_SECRET = (Deno.env.get("SB_UK_AQ_CRON_SECRET") || "").trim() ||
+  crypto.randomUUID() + crypto.randomUUID();
 
 const OPENAQ_TASKS_ENABLED = parseBool(
   Deno.env.get("OPENAQ_TASKS_ENABLED"),
@@ -1311,10 +1313,8 @@ async function runIngestOnce(
 ): Promise<IngestResponse> {
   const headers: HeadersInit = {
     "content-type": "application/json",
+    "x-cron-secret": CRON_SECRET,
   };
-  if (CRON_SECRET) {
-    headers["x-cron-secret"] = CRON_SECRET;
-  }
   const response = await fetch(`http://127.0.0.1:${PORT}/`, {
     method: "POST",
     headers,
@@ -2230,6 +2230,7 @@ async function main(): Promise<void> {
     ],
     env: {
       ...Deno.env.toObject(),
+      SB_UK_AQ_CRON_SECRET: CRON_SECRET,
     },
     stdout: "inherit",
     stderr: "inherit",

@@ -81,11 +81,12 @@ Run from the Ingest repository root. Set the following operator variables to exa
      --to-revisions "$TEST_COMMUNITIES_GATED_REVISION=100" --clear-tags
    ```
 
-   Set the same owner URL for subsequent Communities Cloud Run deployments via the TEST variable inventory. Bind the owner URL, existing upstream credential and existing Edge cron credential for the TEST Edge function using the existing safe secret deployment interface. Deploy only this Edge function with its existing JWT configuration.
+   Set the same owner URL for subsequent Communities Cloud Run deployments via the TEST variable inventory. Use the approved TEST launcher or secret store to provide the existing `BLONDON_COMMUNITIES_OWNER_CONTROL_URL`, `UK_AQ_EDGE_UPSTREAM_SECRET` and `SB_UK_AQ_CRON_SECRET` in the process environment. Run these commands from the Ingest repository root for an existing Edge deployment. Provisioning validates the cron credential before updating any bindings. Deploy only this Edge function with its existing JWT configuration.
 
    ```bash
-   supabase secrets set --env-file "$TEST_COMMUNITIES_EDGE_BINDINGS_FILE" --project-ref "$TEST_INGEST_PROJECT_REF"
-   supabase functions deploy ingest_breathelondon --project-ref "$TEST_INGEST_PROJECT_REF"
+   python3 scripts/uk_aq_set_edge_secrets.py "$TEST_INGEST_PROJECT_REF" \
+     BLONDON_COMMUNITIES_OWNER_CONTROL_URL UK_AQ_EDGE_UPSTREAM_SECRET &&
+     supabase functions deploy ingest_breathelondon --project-ref "$TEST_INGEST_PROJECT_REF"
    ```
 
    Verify authenticated legacy mutation calls are fenced while paused and the gated revision reports no in-flight work. Verify any earlier Cloud Run jobs or tagged routes and standalone scripts cannot admit mutations. For standalone scripts, require the gated checkout and owner URL in the approved launcher or suspend the launcher. Allow outstanding requests their full provider/app timeout and verify IngestDB has no active Communities claim before starting the incoming runtime. A paused scheduler alone cannot establish this.

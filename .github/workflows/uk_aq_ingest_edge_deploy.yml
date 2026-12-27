@@ -62,14 +62,16 @@ jobs:
               output.write("PROJECT_REF=" + parsed.hostname.split(".")[0] + "\n")
           PY
       - name: Set retention and deploy selected backends
+        env:
+          SB_UK_AQ_CRON_SECRET: ${{ secrets.SB_UK_AQ_CRON_SECRET }}
         run: |
           set -euo pipefail
-          supabase secrets set --project-ref "$PROJECT_REF" INGESTDB_RETENTION_DAYS="$INGESTDB_RETENTION_DAYS"
           case "$TARGET_FUNCTION" in
             all) functions=(ingest_breathelondon ingest_openaq ingest_sos ingest_sensorcommunity) ;;
             ingest_breathelondon|ingest_openaq|ingest_sos|ingest_sensorcommunity) functions=("$TARGET_FUNCTION") ;;
             *) echo "Unknown ingest function" >&2; exit 1 ;;
           esac
+          python3 scripts/uk_aq_set_edge_secrets.py "$PROJECT_REF" INGESTDB_RETENTION_DAYS
           for function in "${functions[@]}"; do
-            supabase functions deploy "$function" --project-ref "$PROJECT_REF" --no-verify-jwt
+            supabase functions deploy "$function" --project-ref "$PROJECT_REF" --no-verify-jwt --yes
           done

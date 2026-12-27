@@ -462,8 +462,8 @@ function openaqHeaders(): Record<string, string> {
 }
 
 function requireCronSecret(req: Request): Response | null {
-  if (!SB_UK_AQ_CRON_SECRET) {
-    return null;
+  if (!SB_UK_AQ_CRON_SECRET.trim()) {
+    return new Response("Cron authentication is not configured", { status: 503 });
   }
   const header = req.headers.get("x-cron-secret");
   if (!header || header !== SB_UK_AQ_CRON_SECRET) {
@@ -2683,6 +2683,10 @@ serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204 });
   }
+  const authResponse = requireCronSecret(req);
+  if (authResponse) {
+    return authResponse;
+  }
   rateLimitState.remaining = null;
   rateLimitState.stop = false;
   rateLimitState.stopReason = null;
@@ -2690,10 +2694,6 @@ serve(async (req) => {
   rateLimitState.firstRemaining = null;
   rateLimitState.reset = null;
   rateLimitState.resetAt = null;
-  const authResponse = requireCronSecret(req);
-  if (authResponse) {
-    return authResponse;
-  }
   try { await loadRetention("openaq"); } catch (error) {
     console.error("Retention ownership lookup failed:", error);
     return new Response("Internal server error.", { status: 500 });
