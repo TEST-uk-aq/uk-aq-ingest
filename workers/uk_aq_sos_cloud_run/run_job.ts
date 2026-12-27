@@ -1742,6 +1742,7 @@ async function main(): Promise<void> {
     );
     payload.stations_selected = payloadPlan.stationRows.length;
     payload.stations_polled = successfullyPolledStationIds.size;
+    payload.series_polled = successfullyPolledTimeseriesIds.size;
 
     const maxTimeseriesLastObservedAt = await fetchMaxTimeseriesLastValueAt(
       payloadPlan.timeseriesIds,
@@ -1817,7 +1818,9 @@ async function main(): Promise<void> {
       stations_selected: payloadPlan.stationRows.length,
       stations_attempted: toIntegerOrNull(payload.stations_attempted),
       stations_polled: successfullyPolledStationIds.size,
-      series_polled: toIntegerOrNull(payload?.series_polled),
+      series_polled: successfullyPolledTimeseriesIds.size,
+      checkpoint_write_failure_count:
+        toIntegerOrNull(payload?.checkpoint_write_failure_count) ?? 0,
       observations_upserted: toIntegerOrNull(payload?.observations_upserted),
       partial: payload?.partial === true,
       stopped_reason: toStringOrNull(payload?.stopped_reason),

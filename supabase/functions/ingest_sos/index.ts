@@ -737,6 +737,7 @@ serve(async (req) => {
         if (shouldPoll) {
           const checkpointCandidates = requestedTimeseriesIds?.length ? series.slice() : [];
           const successfullyPolledTimeseriesIds = new Set<number>();
+          const checkpointWriteFailedTimeseriesIds = new Set<number>();
           let htmlFallbackIncomplete = false;
           const beforeRecencyFilter = series.length;
           const withRecentLastValue = series.filter((row) => {
@@ -1523,7 +1524,7 @@ serve(async (req) => {
               (row) => successfullyPolledTimeseriesIds.has(Number(row.id)),
             );
             if (successfulCheckpointCandidates.length) {
-              await upsertSosTimeseriesCheckpoints(
+              const checkpointWriteOutcome = await upsertSosTimeseriesCheckpoints(
                 successfulCheckpointCandidates.map((row) => ({ id: row.id })),
                 now.toISOString(),
                 errorLogger,
@@ -1531,6 +1532,16 @@ serve(async (req) => {
                 connector?.connector_code ??
                   requestedConnectorCode ?? SOS_CONNECTOR_CODE,
               );
+              for (const timeseriesId of checkpointWriteOutcome.confirmedTimeseriesIds) {
+                checkpointWriteFailedTimeseriesIds.delete(timeseriesId);
+              }
+              for (const timeseriesId of checkpointWriteOutcome.failedTimeseriesIds) {
+                checkpointWriteFailedTimeseriesIds.add(timeseriesId);
+                successfullyPolledTimeseriesIds.delete(timeseriesId);
+              }
+              if (checkpointWriteOutcome.failedTimeseriesIds.size) {
+                errors.push("required successful-timeseries checkpoint write failed");
+              }
             }
 
             if (!ingestDbObservationWriteFailed) {
@@ -1559,8 +1570,24 @@ serve(async (req) => {
             }
 
             const hardGateway502Failure = gateway502Failures > 0 && polled === 0;
+            const checkpointWriteFailureCount = checkpointWriteFailedTimeseriesIds.size;
+            const checkpointWriteFailedTimeseriesSample = [...checkpointWriteFailedTimeseriesIds]
+              .sort((left, right) => left - right)
+              .slice(0, 10);
+            const confirmedSeriesPolled = checkpointCandidates.length
+              ? successfullyPolledTimeseriesIds.size
+              : polled;
+            const confirmedStationIds = checkpointCandidates.length
+              ? new Set(
+                checkpointCandidates
+                  .filter((row) => successfullyPolledTimeseriesIds.has(Number(row.id)))
+                  .map((row) => row.station_id),
+              )
+              : successfullyPolledStationIds;
+            const checkpointWriteFailed = checkpointWriteFailureCount > 0;
             const partial = runtimeBudgetExceeded || htmlFallbackIncomplete ||
-              selectedWorkIncomplete || Boolean(htmlFallbackProbeFailure);
+              selectedWorkIncomplete || Boolean(htmlFallbackProbeFailure) ||
+              checkpointWriteFailed;
             status = hardGateway502Failure ? 502 : partial || errors.length ? 207 : 200;
             responsePayload = {
               status: hardGateway502Failure ? "gateway_failure" : "ok",
@@ -1570,13 +1597,15 @@ serve(async (req) => {
                 ? htmlFallbackIncomplete
                   ? "UK-AIR HTML fallback partially recovered SOS probe failure"
                   : "UK-AIR HTML fallback recovered SOS probe failure"
+                : checkpointWriteFailed
+                ? "One or more required successful-timeseries checkpoint writes failed or were unconfirmed."
                 : null,
               acquisition_method: htmlFallbackProbeFailure ? "ukair_html" : "sos",
               primary_sos_available: !htmlFallbackProbeFailure,
               connector_id: connector.id,
               stations_attempted: attemptedStationIds.size,
-              stations_polled: successfullyPolledStationIds.size,
-              series_polled: polled,
+              stations_polled: confirmedStationIds.size,
+              series_polled: confirmedSeriesPolled,
               observations_upserted: observationsUpserted,
               timeseries_updated: changedTimeseriesIds.size,
               ingestdb_observation_write: ingestDbObservationWriteStats,
@@ -1591,10 +1620,18 @@ serve(async (req) => {
               runtime_deadline_failure_count: runtimeDeadlineFailures.count,
               runtime_deadline_timeseries_sample:
                 runtimeDeadlineFailures.timeseriesSample,
+              ...(checkpointCandidates.length
+                ? {
+                  checkpoint_write_failure_count: checkpointWriteFailureCount,
+                  checkpoint_write_failed_timeseries_sample:
+                    checkpointWriteFailedTimeseriesSample,
+                }
+                : {}),
               partial,
               stopped_reason: runtimeBudgetExceeded
                 ? "runtime_budget_exceeded"
-                : htmlFallbackProbeFailure ? "primary_sos_unavailable" : null,
+                : htmlFallbackProbeFailure ? "primary_sos_unavailable"
+                : checkpointWriteFailed ? "checkpoint_write_failed" : null,
               ...(htmlFallbackProbeFailure
                 ? {
                   upstream_status: htmlFallbackProbeFailure.upstreamStatus,
@@ -1631,7 +1668,16 @@ serve(async (req) => {
   } finally {
     log.info("Poll summary", {
       connector_id: connector?.id ?? requestedConnectorId ?? null,
-      series_polled: polled,
+      series_polled: typeof responsePayload?.series_polled === "number" &&
+          Number.isInteger(responsePayload.series_polled) &&
+          responsePayload.series_polled >= 0
+        ? responsePayload.series_polled
+        : polled,
+      stations_polled: typeof responsePayload?.stations_polled === "number" &&
+          Number.isInteger(responsePayload.stations_polled) &&
+          responsePayload.stations_polled >= 0
+        ? responsePayload.stations_polled
+        : successfullyPolledStationIds.size,
       observations_upserted: observationsUpserted,
       timeseries_updated: changedTimeseriesIds.size,
       errors: errors.length,
@@ -1674,7 +1720,9 @@ serve(async (req) => {
   }
 
   responsePayload.stations_attempted = attemptedStationIds.size;
-  responsePayload.stations_polled = successfullyPolledStationIds.size;
+  if (!Array.isArray(responsePayload.checkpoint_write_failed_timeseries_sample)) {
+    responsePayload.stations_polled = successfullyPolledStationIds.size;
+  }
   await flushServiceEgressMetrics();
   return json(responsePayload, status);
 });
@@ -2862,9 +2910,11 @@ async function upsertSosTimeseriesCheckpoints(
   errorLogger: { logError: (entry: ErrorLogEntry) => Promise<void> },
   connectorId: string | null,
   connectorCode: string | null,
-): Promise<void> {
+): Promise<{ confirmedTimeseriesIds: Set<number>; failedTimeseriesIds: Set<number> }> {
+  const confirmedTimeseriesIds = new Set<number>();
+  const failedTimeseriesIds = new Set<number>();
   if (!series.length) {
-    return;
+    return { confirmedTimeseriesIds, failedTimeseriesIds };
   }
   for (let idx = 0; idx < series.length; idx += 200) {
     const chunk = series.slice(idx, idx + 200);
@@ -2873,29 +2923,62 @@ async function upsertSosTimeseriesCheckpoints(
       last_polled_at: polledAt,
       updated_at: polledAt,
     }));
-    const { error } = await postgrestRequest(
-      "POST",
-      "sos_timeseries_checkpoints",
-      { on_conflict: "timeseries_id" },
-      rows,
-      "resolution=merge-duplicates,return=minimal",
-      UK_AQ_RAW_SCHEMA,
-    );
-    if (error) {
-      console.warn("sos_timeseries_checkpoints upsert failed", error.message);
-      await errorLogger.logError({
-        source: "edge",
-        severity: "error",
-        message: "Failed to update sos_timeseries_checkpoints.",
-        context: {
+    let writeError: { message: string } | null = null;
+    try {
+      const result = await postgrestRequest(
+        "POST",
+        "sos_timeseries_checkpoints",
+        { on_conflict: "timeseries_id" },
+        rows,
+        "resolution=merge-duplicates,return=minimal",
+        UK_AQ_RAW_SCHEMA,
+      );
+      if (result.error !== null) {
+        writeError = {
+          message: boundMessage(result.error.message) ||
+            "Checkpoint upsert returned an error.",
+        };
+      }
+    } catch (error) {
+      writeError = {
+        message: boundMessage(error) ||
+          "Checkpoint upsert response was unconfirmed.",
+      };
+    }
+    if (writeError !== null) {
+      for (const row of chunk) failedTimeseriesIds.add(Number(row.id));
+      try {
+        console.warn("sos_timeseries_checkpoints upsert failed", writeError.message);
+      } catch {
+        // Diagnostics must not prevent later checkpoint batches from running.
+      }
+      try {
+        await errorLogger.logError({
+          source: "edge",
+          severity: "error",
+          message: "Failed to update sos_timeseries_checkpoints.",
+          context: {
+            connector_id: connectorId,
+            error: writeError.message,
+          },
+          connector_code: connectorCode ?? SOS_CONNECTOR_CODE,
           connector_id: connectorId,
-          error: error.message,
-        },
-        connector_code: connectorCode ?? SOS_CONNECTOR_CODE,
-        connector_id: connectorId,
-      });
+        });
+      } catch (loggingError) {
+        try {
+          console.warn(
+            "sos_timeseries_checkpoints failure diagnostic could not be recorded",
+            boundMessage(loggingError),
+          );
+        } catch {
+          // A broken diagnostic sink must not change checkpoint outcomes.
+        }
+      }
+    } else {
+      for (const row of chunk) confirmedTimeseriesIds.add(Number(row.id));
     }
   }
+  return { confirmedTimeseriesIds, failedTimeseriesIds };
 }
 
 async function runPool<T>(

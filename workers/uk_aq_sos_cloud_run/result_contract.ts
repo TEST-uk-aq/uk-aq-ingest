@@ -50,6 +50,8 @@ const RESPONSE_KEYS = [
   "connector_http_status",
   "runtime_deadline_failure_count",
   "runtime_deadline_timeseries_sample",
+  "checkpoint_write_failure_count",
+  "checkpoint_write_failed_timeseries_sample",
   "individual_error_count",
   "stations_selected",
   "stations_attempted",
@@ -106,6 +108,10 @@ function isHttpStatus(value: unknown): value is number {
 function isNonNegativeInteger(value: unknown): value is number {
   const integer = asInteger(value);
   return integer !== null && integer >= 0;
+}
+
+function isNonNegativeJsonInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isOptionalHttpStatus(value: unknown): boolean {
@@ -194,12 +200,30 @@ function isValidChildPayload(payload: Record<string, unknown>): boolean {
     }
   }
   if (
+    payload.checkpoint_write_failure_count !== undefined &&
+    !isNonNegativeJsonInteger(payload.checkpoint_write_failure_count)
+  ) {
+    return false;
+  }
+  if (
     payload.runtime_deadline_timeseries_sample !== undefined &&
     (!Array.isArray(payload.runtime_deadline_timeseries_sample) ||
       payload.runtime_deadline_timeseries_sample.length > 10 ||
       payload.runtime_deadline_timeseries_sample.some((value) =>
         !isNonNegativeInteger(value)
       ))
+  ) {
+    return false;
+  }
+  if (
+    payload.checkpoint_write_failed_timeseries_sample !== undefined &&
+    (!Array.isArray(payload.checkpoint_write_failed_timeseries_sample) ||
+      payload.checkpoint_write_failed_timeseries_sample.length > 10 ||
+      payload.checkpoint_write_failed_timeseries_sample.some((value) =>
+        !isNonNegativeJsonInteger(value)
+      ) ||
+      new Set(payload.checkpoint_write_failed_timeseries_sample).size !==
+        payload.checkpoint_write_failed_timeseries_sample.length)
   ) {
     return false;
   }
