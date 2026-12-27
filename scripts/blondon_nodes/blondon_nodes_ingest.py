@@ -192,10 +192,13 @@ class BreatheLondonNodesClient:
                     url, params=params, timeout=self.timeout,
                     allow_redirects=not self.strict_single_attempt,
                 )
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    if self.strict_single_attempt:
-                        resp.raise_for_status()
-                    time.sleep(min(30, 2 ** attempt)); continue
+                if (
+                    resp.status_code in (429, 500, 502, 503, 504)
+                    and not self.strict_single_attempt
+                    and attempt < self.retries
+                ):
+                    time.sleep(min(30, 2 ** attempt))
+                    continue
                 resp.raise_for_status()
                 payload = resp.json()
                 if payload is None:
@@ -222,7 +225,7 @@ class BreatheLondonNodesClient:
                 if attempt == self.retries:
                     raise
                 time.sleep(min(30, 2 ** attempt))
-        return []
+        raise ValueError("Nodes request retry limit must be positive.")
 
 
 class PubSubPublisher:
@@ -1064,7 +1067,8 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
             last_at = None
             last_value = None
             try:
-                payload = client.sensor_data(station_ref, sp, start_time, end_time); api_calls += 1
+                api_calls += 1
+                payload = client.sensor_data(station_ref, sp, start_time, end_time)
                 if not payload:
                     empty_series += 1
                 (
