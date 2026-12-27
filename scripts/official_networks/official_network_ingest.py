@@ -8,8 +8,10 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -40,6 +42,7 @@ SERVICE_REF = "default"
 DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_RETRIES = 3
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+SITE_FETCH_WORKERS = 4
 
 
 def response_rows(response: Any) -> List[Dict[str, Any]]:
@@ -566,17 +569,36 @@ def html_observations(
     }
     warnings: List[str] = []
 
+    targets: List[Tuple[str, Mapping[str, Dict[str, Any]]]] = []
     for station in stations:
         station_id = int(station["id"])
         site_code = str(station["station_ref"]).upper()
         destination = timeseries_by_station.get(station_id) or {}
-        if not destination:
-            continue
-        stats["stations_attempted"] += 1
+        if destination:
+            targets.append((site_code, destination))
+
+    # requests.Session is not shared between threads: one client per worker.
+    worker_state = threading.local()
+
+    def fetch_site(site_code: str) -> Tuple[Any, Optional[Exception]]:
+        client = getattr(worker_state, "http", None)
+        if client is None:
+            client = worker_state.http = HttpClient(http.timeout, http.retries)
         try:
-            html = http.get_text(profile.site_url(site_code))
-            payload = parse_embedded_graph_data(html)
+            html = client.get_text(profile.site_url(site_code))
+            return parse_embedded_graph_data(html), None
         except (requests.RequestException, GraphDataError) as exc:
+            return None, exc
+
+    fetch_started = time.monotonic()
+    with ThreadPoolExecutor(max_workers=SITE_FETCH_WORKERS) as executor:
+        # map() yields in input order and re-raises unexpected worker exceptions.
+        results = list(executor.map(fetch_site, [code for code, _ in targets]))
+    stats["site_fetch_ms"] = int((time.monotonic() - fetch_started) * 1000)
+
+    for (site_code, destination), (payload, exc) in zip(targets, results):
+        stats["stations_attempted"] += 1
+        if exc is not None:
             stats["stations_failed"] += 1
             warnings.append(f"{site_code}: {type(exc).__name__}: {exc}")
             continue
@@ -916,6 +938,11 @@ def run_ingest(
         "series_failed": stats.get("series_failed", 0),
         "source_failures": stats.get("source_failures", 0),
         "graph_period_days": stats.get("graph_period_days"),
+        **(
+            {"site_fetch_ms": stats["site_fetch_ms"]}
+            if "site_fetch_ms" in stats
+            else {}
+        ),
         "last_observed_at": last_observed_at,
         "secondary": secondary,
         "warnings": warnings[:50],
