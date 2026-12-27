@@ -1465,8 +1465,32 @@ function rateLimitDelayMs(reset: number | null): number {
   return Math.max(0, resetMs - Date.now());
 }
 
+type OpenAQSourceRuntime = { deadline: number; exhausted: boolean };
+
+const OPENAQ_RUNTIME_STOP_REASON = "runtime_budget_exceeded";
+
+class OpenAQSourceDeadlineError extends Error {
+  constructor() {
+    super(OPENAQ_RUNTIME_STOP_REASON);
+  }
+}
+
+class OpenAQNetworkError extends Error {}
+
+function openaqSourceRuntimeExpired(runtime: OpenAQSourceRuntime): boolean {
+  runtime.exhausted ||= Date.now() >= runtime.deadline;
+  return runtime.exhausted;
+}
+
+function requireOpenaqSourceRuntime(runtime: OpenAQSourceRuntime): void {
+  if (openaqSourceRuntimeExpired(runtime)) {
+    throw new OpenAQSourceDeadlineError();
+  }
+}
+
 async function maybeSleepForRateLimit(
   headers: Headers,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
   status?: number,
 ): Promise<void> {
@@ -1476,6 +1500,8 @@ async function maybeSleepForRateLimit(
   }
   if (info.remaining <= 1) {
     const delayMs = rateLimitDelayMs(info.reset);
+    const remainingMs = Math.max(0, runtime.deadline - Date.now());
+    const sleepMs = Math.min(delayMs, remainingMs);
     if (rawRecorder) {
       rawRecorder.recordEvent("rate_limit", {
         status: status ?? null,
@@ -1483,10 +1509,18 @@ async function maybeSleepForRateLimit(
         limit: info.limit,
         used: info.used,
         reset: info.reset,
-        sleep_ms: delayMs,
+        sleep_ms: sleepMs,
       });
     }
-    await sleep(delayMs);
+    await sleep(sleepMs);
+    runtime.exhausted ||= delayMs > remainingMs ||
+      Date.now() >= runtime.deadline;
+    if (delayMs > remainingMs && !rateLimitState.stop) {
+      // Preserve reset-based scheduling even if the configured stop threshold
+      // is lower than the threshold for waiting on the provider's reset.
+      rateLimitState.stop = true;
+      rateLimitState.stopReason = "remaining_low";
+    }
   }
 }
 
@@ -1688,13 +1722,89 @@ async function reserveSharedOpenaqBudget(
   return sharedBudgetState.granted === true;
 }
 
+function recordOpenaqRateLimit(resp: Response, bodyTimedOut = false) {
+  const info = parseRateLimitHeaders(resp.headers);
+  if (info.remaining !== null) {
+    rateLimitState.remaining = info.remaining;
+    if (rateLimitState.firstRemaining === null) {
+      rateLimitState.firstRemaining = info.remaining;
+    }
+    if (info.limit !== null) {
+      rateLimitState.limit = info.limit;
+    }
+    if (info.reset !== null) {
+      rateLimitState.reset = info.reset;
+      const resetMs = rateLimitResetToEpochMs(info.reset);
+      rateLimitState.resetAt = resetMs === null
+        ? null
+        : new Date(resetMs).toISOString();
+    }
+    if (
+      info.remaining <= OPENAQ_RATE_LIMIT_STOP_THRESHOLD ||
+      (bodyTimedOut && resp.ok && info.remaining <= 1 && info.reset !== null &&
+        !rateLimitState.stop)
+    ) {
+      rateLimitState.stop = true;
+      rateLimitState.stopReason = "remaining_low";
+    }
+  }
+  if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+    rateLimitState.stop = true;
+    rateLimitState.stopReason = resp.status === 429
+      ? "rate_limit_429"
+      : `auth_${resp.status}`;
+  }
+  return info;
+}
+
+async function fetchOpenaqResponse(
+  url: string,
+  runtime: OpenAQSourceRuntime,
+): Promise<{ resp: Response; payload: unknown }> {
+  const controller = new AbortController();
+  const headers = openaqHeaders();
+  const timer = setTimeout(() => {
+    runtime.exhausted = true;
+    controller.abort();
+  }, Math.max(0, runtime.deadline - Date.now()));
+  let resp: Response | undefined;
+  try {
+    requireOpenaqSourceRuntime(runtime);
+    requestBudgetState.total += 1;
+    resp = await fetch(url, { headers, signal: controller.signal }).catch(
+      (err) => {
+        throw new OpenAQNetworkError(
+          `OpenAQ request failed (network): ${String(err)}`,
+        );
+      },
+    );
+    const contentType = resp.headers.get("content-type") ?? "";
+    const payload = contentType.includes("application/json")
+      ? await resp.json()
+      : await resp.text();
+    requireOpenaqSourceRuntime(runtime);
+    return { resp, payload };
+  } catch (err) {
+    if (openaqSourceRuntimeExpired(runtime)) {
+      controller.abort();
+      // A stalled body can still carry a genuine provider limit or auth status.
+      if (resp) recordOpenaqRateLimit(resp, true);
+      throw new OpenAQSourceDeadlineError();
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function openaqRequest(
   path: string,
-  params?: Record<string, string | number>,
+  params: Record<string, string | number>,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
 ): Promise<unknown> {
   const url = new URL(`${OPENAQ_BASE_URL}/${path.replace(/^\//, "")}`);
-  for (const [key, value] of Object.entries(params ?? {})) {
+  for (const [key, value] of Object.entries(params)) {
     if (value !== undefined && value !== null) {
       url.searchParams.set(key, String(value));
     }
@@ -1703,6 +1813,7 @@ async function openaqRequest(
     ? Math.max(1, OPENAQ_RATE_LIMIT_RETRIES)
     : DEFAULT_RATE_LIMIT_RETRIES;
   for (let attempt = 1; attempt <= retries; attempt += 1) {
+    requireOpenaqSourceRuntime(runtime);
     if (requestBudgetState.total >= requestBudgetState.maxPerRun) {
       rateLimitState.stop = true;
       rateLimitState.stopReason = "max_requests_per_run";
@@ -1722,71 +1833,49 @@ async function openaqRequest(
       } else {
         rateLimitState.stopReason = sharedReason;
       }
+    }
+    requireOpenaqSourceRuntime(runtime);
+    if (!sharedBudgetGranted) {
       throw new Error(
         `OpenAQ shared budget blocked request (${rateLimitState.stopReason})`,
       );
     }
 
-    requestBudgetState.total += 1;
-
     let resp: Response;
+    let payload: unknown;
     try {
-      resp = await fetch(url.toString(), { headers: openaqHeaders() });
+      ({ resp, payload } = await fetchOpenaqResponse(url.toString(), runtime));
     } catch (err) {
-      if (attempt < retries && !rateLimitState.stop) {
-        await sleep(Math.min(5000, attempt * 1000));
+      if (
+        err instanceof OpenAQNetworkError && attempt < retries &&
+        !rateLimitState.stop
+      ) {
+        const delayMs = Math.min(5000, attempt * 1000);
+        const remainingMs = runtime.deadline - Date.now();
+        await sleep(Math.min(delayMs, remainingMs));
+        runtime.exhausted ||= delayMs > remainingMs;
         continue;
       }
-      throw new Error(`OpenAQ request failed (network): ${String(err)}`);
+      throw err;
     }
 
-    const contentType = resp.headers.get("content-type") ?? "";
-    const payload = contentType.includes("application/json")
-      ? await resp.json()
-      : await resp.text();
-    const info = parseRateLimitHeaders(resp.headers);
-    if (info.remaining !== null && Number.isFinite(info.remaining)) {
-      rateLimitState.remaining = info.remaining;
-      if (rateLimitState.firstRemaining === null) {
-        rateLimitState.firstRemaining = info.remaining;
-      }
-      if (info.limit !== null && Number.isFinite(info.limit)) {
-        rateLimitState.limit = info.limit;
-      }
-      if (info.reset !== null && Number.isFinite(info.reset)) {
-        rateLimitState.reset = info.reset;
-        const resetMs = rateLimitResetToEpochMs(info.reset);
-        rateLimitState.resetAt = resetMs === null
-          ? null
-          : new Date(resetMs).toISOString();
-      }
-      if (info.remaining <= OPENAQ_RATE_LIMIT_STOP_THRESHOLD) {
-        rateLimitState.stop = true;
-        rateLimitState.stopReason = "remaining_low";
-      }
-    }
+    const info = recordOpenaqRateLimit(resp);
     if (rawRecorder) {
-      rawRecorder.recordResponse(path, params ?? {}, resp.status, payload);
+      rawRecorder.recordResponse(path, params, resp.status, payload);
     }
     if (resp.status === 401) {
-      rateLimitState.stop = true;
-      rateLimitState.stopReason = "auth_401";
       const message = typeof payload === "string"
         ? payload
         : JSON.stringify(payload);
       throw new Error(`OpenAQ request failed (401): ${message}`);
     }
     if (resp.status === 403) {
-      rateLimitState.stop = true;
-      rateLimitState.stopReason = "auth_403";
       const message = typeof payload === "string"
         ? payload
         : JSON.stringify(payload);
       throw new Error(`OpenAQ request failed (403): ${message}`);
     }
     if (resp.status === 429) {
-      rateLimitState.stop = true;
-      rateLimitState.stopReason = "rate_limit_429";
       if (rawRecorder) {
         rawRecorder.recordEvent("rate_limit", {
           status: resp.status,
@@ -1805,7 +1894,7 @@ async function openaqRequest(
         : JSON.stringify(payload);
       throw new Error(`OpenAQ request failed (${resp.status}): ${message}`);
     }
-    await maybeSleepForRateLimit(resp.headers, rawRecorder, resp.status);
+    await maybeSleepForRateLimit(resp.headers, runtime, rawRecorder, resp.status);
     return payload;
   }
   throw new Error("OpenAQ request failed: retries exhausted");
@@ -1813,6 +1902,7 @@ async function openaqRequest(
 
 async function listLocations(
   bbox: string,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
 ): Promise<OpenAQLocation[]> {
   const results: OpenAQLocation[] = [];
@@ -1824,6 +1914,7 @@ async function listLocations(
     const payload = await openaqRequest(
       "locations",
       { bbox, limit, page },
+      runtime,
       rawRecorder,
     );
     const payloadResults = (payload as { results?: unknown } | null)?.results;
@@ -1850,11 +1941,13 @@ async function listLocations(
 
 async function listLatestForLocation(
   locationId: string,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
 ): Promise<OpenAQLatestRecord[]> {
   const payload = await openaqRequest(
     `locations/${locationId}/latest`,
     { limit: 1000 },
+    runtime,
     rawRecorder,
   );
   const payloadResults = (payload as { results?: unknown } | null)?.results;
@@ -1867,6 +1960,7 @@ async function listHourlyMeasurements(
   timeseriesRef: string,
   datetimeFrom: string | null,
   datetimeTo: string | null,
+  runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
 ): Promise<{ records: OpenAQHourlyRecord[]; pages: number; limit: number }> {
   const results: OpenAQHourlyRecord[] = [];
@@ -1876,6 +1970,7 @@ async function listHourlyMeasurements(
   let page = 1;
   let pages = 0;
   while (true) {
+    requireOpenaqSourceRuntime(runtime);
     if (rateLimitState.stop) {
       break;
     }
@@ -1889,6 +1984,7 @@ async function listHourlyMeasurements(
     const payload = await openaqRequest(
       `sensors/${timeseriesRef}/measurements/hourly`,
       params,
+      runtime,
       rawRecorder,
     );
     pages += 1;
@@ -1921,18 +2017,21 @@ async function runPool<T>(
   const limit = Number.isFinite(concurrency) && concurrency > 0
     ? Math.floor(concurrency)
     : 1;
-  for (const item of items) {
-    if (shouldStop && shouldStop()) {
-      break;
+  try {
+    for (const item of items) {
+      if (shouldStop?.()) {
+        break;
+      }
+      const task = worker(item).finally(() => pool.delete(task));
+      pool.add(task);
+      if (pool.size >= limit) {
+        await Promise.race(pool);
+      }
     }
-    const task = worker(item);
-    pool.add(task);
-    task.finally(() => pool.delete(task));
-    if (pool.size >= limit) {
-      await Promise.race(pool);
-    }
+    await Promise.all(pool);
+  } finally {
+    await Promise.allSettled(pool);
   }
-  await Promise.all(pool);
 }
 
 function recordObservation(
@@ -2782,8 +2881,12 @@ serve(async (req) => {
     : DEFAULT_MAX_RUNTIME_SECONDS;
   const runtimeDeadline = runStartedAt + maxRuntimeSeconds * 1000;
   const runtimeDeadlineReached = () => Date.now() >= runtimeDeadline;
-  const shouldStop = () => runtimeDeadlineReached() || rateLimitState.stop;
-  let timeBudgetHit = false;
+  const sourceRuntime: OpenAQSourceRuntime = {
+    deadline: runtimeDeadline,
+    exhausted: false,
+  };
+  const shouldStop = () =>
+    openaqSourceRuntimeExpired(sourceRuntime) || rateLimitState.stop;
   const logLines: string[] = [];
   const runWarnings: RunWarningEntry[] = [];
   errorLogLines = [];
@@ -2991,15 +3094,20 @@ serve(async (req) => {
   let locations: OpenAQLocation[] = [];
   if (locationsFetched) {
     try {
-      locations = await listLocations(bbox, rawRecorder);
+      locations = await listLocations(bbox, sourceRuntime, rawRecorder);
     } catch (err) {
-      if (isSharedBudgetLimitReason(rateLimitState.stopReason)) {
-        const warning = buildSharedBudgetWarning(
-          { phase: "location_fetch", error: String(err) },
-          connector.id,
-        );
-        runWarnings.push(warning);
-        logLine("WARN", "OpenAQ location fetch failed", warning);
+      const runtimeStopped = err instanceof OpenAQSourceDeadlineError;
+      if (
+        runtimeStopped || isSharedBudgetLimitReason(rateLimitState.stopReason)
+      ) {
+        const context = { phase: "location_fetch", error: String(err) };
+        if (runtimeStopped) {
+          logLine("WARN", "OpenAQ location fetch failed", context);
+        } else {
+          const warning = buildSharedBudgetWarning(context, connector.id);
+          runWarnings.push(warning);
+          logLine("WARN", "OpenAQ location fetch failed", warning);
+        }
         return jsonResponse({
           connector_code: connectorCode,
           stations_requested: stationsRequested,
@@ -3017,9 +3125,13 @@ serve(async (req) => {
           window_hours: windowHours,
           station_fetch_enabled: locationsFetched,
           partial: true,
-          stopped_reason: rateLimitState.stopReason,
-          rate_limit_stop: true,
+          stopped_reason: runtimeStopped
+            ? OPENAQ_RUNTIME_STOP_REASON
+            : rateLimitState.stopReason,
+          rate_limit_stop: rateLimitState.stop,
           rate_limit_stop_reason: rateLimitState.stopReason,
+          rate_limit_reset: rateLimitState.reset,
+          rate_limit_reset_at: rateLimitState.resetAt,
           requests_total: requestBudgetState.total,
           max_requests_per_run: requestBudgetState.maxPerRun,
           dry_run: dryRun,
@@ -3337,6 +3449,7 @@ serve(async (req) => {
   const gapHasRecentGapByTimeseriesRef = new Map<string, boolean>();
   const seenStationIds = new Set<number>();
   const polledStationIds = new Set<number>();
+  const runtimeInterruptedStationIds = new Set<number>();
   const windowMs = Number.isFinite(windowHours) && windowHours > 0
     ? windowHours * 60 * 60 * 1000
     : null;
@@ -3484,7 +3597,6 @@ serve(async (req) => {
 
   await runPool(locationIds, OPENAQ_CONCURRENCY, async (locationId) => {
     if (shouldStop()) {
-      timeBudgetHit = runtimeDeadlineReached();
       return;
     }
     const stationIdValue = stationIdByRef[locationId];
@@ -3526,6 +3638,10 @@ serve(async (req) => {
         const requestsRemaining = requestBudgetState.maxPerRun -
           requestBudgetState.total;
         if (requestsRemaining <= requestBudgetState.gapReserveMin) {
+          if (openaqSourceRuntimeExpired(sourceRuntime)) {
+            runtimeInterruptedStationIds.add(stationId);
+            return;
+          }
           requestBudgetState.gapSkippedBudgetRequests += 1;
           if (stationId === debugStationId) {
             logLine("INFO", "OpenAQ debug timeseries skipped (gap reserve)", {
@@ -3538,7 +3654,9 @@ serve(async (req) => {
           break;
         }
         if (shouldStop()) {
-          timeBudgetHit = runtimeDeadlineReached();
+          if (sourceRuntime.exhausted) {
+            runtimeInterruptedStationIds.add(stationId);
+          }
           return;
         }
         const timeseriesId = timeseriesIdByRef[timeseriesRef];
@@ -3588,6 +3706,7 @@ serve(async (req) => {
             timeseriesRef,
             datetimeFrom,
             datetimeTo,
+            sourceRuntime,
             rawRecorder,
           );
           hourly = hourlyResult.records;
@@ -3612,6 +3731,15 @@ serve(async (req) => {
             timeseries_ref: timeseriesRef,
             error: String(err),
           };
+          if (err instanceof OpenAQSourceDeadlineError) {
+            runtimeInterruptedStationIds.add(stationId);
+            logLine(
+              "WARN",
+              "OpenAQ hourly measurements fetch failed",
+              warningContext,
+            );
+            return;
+          }
           if (shouldTreatAsSharedBudgetWarning(err)) {
             const warning = buildSharedBudgetWarning(
               warningContext,
@@ -3760,14 +3888,17 @@ serve(async (req) => {
       if (stationId !== null && Number.isFinite(stationId)) {
         polledStationIds.add(stationId);
       }
-      latest = await listLatestForLocation(locationId, rawRecorder);
+      latest = await listLatestForLocation(locationId, sourceRuntime, rawRecorder);
     } catch (err) {
       const warningContext = {
         station_id: stationId,
         location_id: locationId,
         error: String(err),
       };
-      if (shouldTreatAsSharedBudgetWarning(err)) {
+      if (err instanceof OpenAQSourceDeadlineError) {
+        if (stationId !== null) runtimeInterruptedStationIds.add(stationId);
+        logLine("WARN", "OpenAQ latest fetch failed", warningContext);
+      } else if (shouldTreatAsSharedBudgetWarning(err)) {
         const warning = buildSharedBudgetWarning(warningContext, connector.id);
         runWarnings.push(warning);
         logLine("WARN", "OpenAQ latest fetch failed", warning);
@@ -3806,13 +3937,7 @@ serve(async (req) => {
         stationIdByObservedTimeseriesRef,
       );
     }
-  }, () => {
-    if (shouldStop()) {
-      timeBudgetHit = runtimeDeadlineReached();
-      return true;
-    }
-    return false;
-  });
+  }, shouldStop);
 
   if (!locationsFetched) {
     for (const timeseriesRef of observationsByTimeseries.keys()) {
@@ -3959,7 +4084,7 @@ serve(async (req) => {
     observsRowsPrepared = observsRows.length;
     observsRowsDedupedPrewrite = observationsRowsDedupedPrewrite;
 
-    await writeOpenAqIngestDbObservations({
+    const writerStopped = await writeOpenAqIngestDbObservations({
       write: () =>
         upsertObservations(
           observationRows,
@@ -3990,7 +4115,46 @@ serve(async (req) => {
             ingestDbObservationWriteStats.terminal_reason,
         });
       },
+    }).catch((err) => {
+      if (
+        sourceRuntime.exhausted && isIngestDbObservationWriteError(err) &&
+        err.terminalReason === "runtime_budget"
+      ) {
+        return true;
+      }
+      throw err;
     });
+    if (writerStopped) {
+      // Keep the writer's stop boundary and report any chunks it committed.
+      return jsonResponse({
+        connector_code: connectorCode,
+        stations_requested: stationsRequested,
+        stations_selected: stationsSelected,
+        stations_polled: polledStationIds.size,
+        stations_updated: stationsUpdated,
+        timeseries_updated: timeseriesRows.length,
+        observations_upserted: observationsUpserted,
+        ingestdb_observation_write: ingestDbObservationWriteStats,
+        observations_rows_input: observationsRowsInput,
+        observations_rows_prepared: observationsRowsPrepared,
+        observations_rows_deduped_prewrite: observationsRowsDedupedPrewrite,
+        series_polled: seriesPolled,
+        station_fetch_enabled: locationsFetched,
+        partial: true,
+        stopped_reason: OPENAQ_RUNTIME_STOP_REASON,
+        rate_limit_remaining: rateLimitState.remaining,
+        rate_limit_stop: rateLimitState.stop,
+        rate_limit_stop_reason: rateLimitState.stopReason,
+        rate_limit_reset: rateLimitState.reset,
+        rate_limit_reset_at: rateLimitState.resetAt,
+        requests_total: requestBudgetState.total,
+        max_requests_per_run: requestBudgetState.maxPerRun,
+        gap_requests_skipped_budget: requestBudgetState.gapSkippedBudgetRequests,
+        dry_run: dryRun,
+        warnings: runWarnings,
+        ...sharedBudgetResponseFields(),
+      });
+    }
     if (observsRows.length) {
       // The stores are deliberately independent: this ObsAQIDB operation is
       // not part of a cross-database transaction with IngestDB.
@@ -4123,6 +4287,10 @@ serve(async (req) => {
       return { minObserved, recentGapMinObserved };
     };
     for (const stationId of polledStationIds) {
+      // Keep an interrupted station due while retaining complete series results.
+      if (runtimeInterruptedStationIds.has(stationId)) {
+        continue;
+      }
       const checkpoint = checkpointByStationId[stationId];
       const _isNewCheckpoint = checkpoint === undefined;
       const previousLastObserved = checkpoint?.last_observed_at ?? null;
@@ -4447,8 +4615,8 @@ serve(async (req) => {
     });
   }
 
-  const stoppedReason = timeBudgetHit
-    ? "runtime_budget_exceeded"
+  const stoppedReason = sourceRuntime.exhausted
+    ? OPENAQ_RUNTIME_STOP_REASON
     : rateLimitState.stop
     ? (rateLimitState.stopReason ?? "rate_limit_guard")
     : null;
@@ -4494,7 +4662,7 @@ serve(async (req) => {
     rate_limit_reset_at: rateLimitState.resetAt,
     rate_limit_stop: rateLimitState.stop,
     rate_limit_stop_reason: rateLimitState.stopReason,
-    partial: timeBudgetHit,
+    partial: sourceRuntime.exhausted,
     stopped_reason: stoppedReason,
     requests_total: requestBudgetState.total,
     max_requests_per_run: requestBudgetState.maxPerRun,
@@ -4633,7 +4801,7 @@ serve(async (req) => {
     window_hours: windowHours,
     last_observed_at: lastObservedAt,
     station_fetch_enabled: locationsFetched,
-    partial: timeBudgetHit,
+    partial: sourceRuntime.exhausted,
     stopped_reason: stoppedReason,
     rate_limit_remaining: rateLimitState.remaining,
     rate_limit_limit: rateLimitState.limit,
