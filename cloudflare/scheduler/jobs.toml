@@ -25,8 +25,8 @@ dry_run = false
 notes = "Breathe London Communities ingest trigger"
 
 [jobs.uk_aq_blondon_nodes]
-enabled = false
-cron_expr = "*/30 * * * *"
+enabled = true
+cron_expr = "0 * * * *"
 target_type = "cloud_run"
 cloud_run_url_managed_by_deploy = true
 cloud_run_method = "POST"
