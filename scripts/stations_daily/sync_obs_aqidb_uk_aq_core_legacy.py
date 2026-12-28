@@ -26,6 +26,8 @@ import re
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -85,6 +87,8 @@ PK_RPC = "uk_aq_rpc_info_schema_primary_keys"
 CORE_SELECT_RPC = "uk_aq_rpc_core_table_select"
 CORE_UPSERT_RPC = "uk_aq_rpc_core_table_upsert"
 CORE_DELETE_KEYS_RPC = "uk_aq_rpc_core_table_delete_keys"
+OBSERVED_PROPERTIES = "observed_properties"
+OBSERVED_PROPERTIES_CAPTURE_RPC = "uk_aq_rpc_observed_properties_mirror_capture_v1"
 REPAIR_OBSERVED_PROPERTIES_RPC = "uk_aq_rpc_repair_observed_property_id_drift"
 REPAIR_OBSERVED_PROPERTIES_ENV = "OBS_AQIDB_REPAIR_OBSERVED_PROPERTY_IDS"
 BREATHE_LONDON_NODES_CONNECTOR_CODE = "blondon_nodes"
@@ -242,6 +246,34 @@ class ColumnMeta:
             column_default=normalize_default(self.column_default),
             ordinal_position=self.ordinal_position,
         )
+
+
+OBSERVED_PROPERTY_COLUMNS = [
+    ColumnMeta(OBSERVED_PROPERTIES, name, data_type, nullable, default, position)
+    for position, (name, data_type, nullable, default) in enumerate(
+        (
+            ("id", "int8", "NO", None),
+            ("code", "text", "NO", None),
+            ("display_name", "text", "NO", None),
+            ("domain", "text", "NO", None),
+            ("canonical_uom", "text", "YES", None),
+            ("created_at", "timestamptz", "YES", "now()"),
+            ("updated_at", "timestamptz", "YES", "now()"),
+            ("display_order", "int4", "YES", None),
+            ("metadata", "jsonb", "NO", "'{}'"),
+            ("poll_enabled", "bool", "NO", "true"),
+            ("public_display_enabled", "bool", "NO", "false"),
+        ),
+        start=1,
+    )
+]
+OBSERVED_PROPERTY_PROJECTION = [column.column_name for column in OBSERVED_PROPERTY_COLUMNS]
+
+
+@dataclass(frozen=True)
+class ObservedPropertiesCapture:
+    encoded_rows: List[str]
+    rows_by_id: Dict[int, Dict[str, Any]]
 
 
 def required_env(name: str) -> str:
@@ -550,11 +582,14 @@ class PostgrestClient:
         profile: str,
         params: Optional[Dict[str, str]] = None,
         payload: Optional[Any] = None,
+        encoded_payload: Optional[bytes] = None,
+        exact_numbers: bool = False,
         extra_headers: Optional[Dict[str, str]] = None,
         timeout: int = 60,
     ) -> Any:
         url = f"{self.base_url}{path}"
         request_label = format_retry_prefix(method, path, params)
+        body_arguments = {"data": encoded_payload} if encoded_payload is not None else {"json": payload}
 
         for attempt in range(1, RETRY_MAX_ATTEMPTS + 1):
             started_at = time.monotonic()
@@ -564,8 +599,8 @@ class PostgrestClient:
                     url=url,
                     headers=self._headers(profile, extra_headers),
                     params=params,
-                    json=payload,
                     timeout=timeout,
+                    **body_arguments,
                 )
             except requests.RequestException as exc:
                 if not is_retryable_request_exception(exc):
@@ -615,6 +650,8 @@ class PostgrestClient:
             if response.ok:
                 if response.status_code == 204 or not response.text.strip():
                     return []
+                if exact_numbers:
+                    return response.json(parse_float=Decimal)
                 return response.json()
 
             body = response.text.strip()
@@ -698,22 +735,26 @@ class PostgrestClient:
         select_columns: Optional[Sequence[str]] = None,
         order_columns: Optional[Sequence[str]] = None,
         page_size: int = PAGE_SIZE,
+        complete: bool = False,
     ) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
         offset = 0
         while True:
             try:
-                payload = self.rpc(
-                    CORE_SELECT_RPC,
-                    profile=PUBLIC_SCHEMA,
-                    args={
-                        "p_table_name": table,
-                        "p_select_columns": list(select_columns) if select_columns else None,
-                        "p_order_columns": list(order_columns) if order_columns else None,
-                        "p_limit": page_size,
-                        "p_offset": offset,
-                    },
-                )
+                args = {
+                    "p_table_name": table,
+                    "p_select_columns": list(select_columns) if select_columns else None,
+                    "p_order_columns": list(order_columns) if order_columns else None,
+                    "p_limit": page_size,
+                    "p_offset": offset,
+                }
+                if complete:
+                    payload = self.request_json(
+                        "POST", f"/rest/v1/rpc/{CORE_SELECT_RPC}", profile=PUBLIC_SCHEMA,
+                        payload=args, exact_numbers=True,
+                    )
+                else:
+                    payload = self.rpc(CORE_SELECT_RPC, profile=PUBLIC_SCHEMA, args=args)
             except SyncError as exc:
                 message = str(exc)
                 if is_missing_rpc_error(message):
@@ -739,12 +780,22 @@ class PostgrestClient:
                 row = item.get("row_data")
                 if not isinstance(row, dict):
                     raise SyncError(
-                        f"{CORE_SELECT_RPC} returned invalid row_data for {table}: {json.dumps(item, sort_keys=True)}"
+                        f"{CORE_SELECT_RPC} returned invalid row_data for {table}"
                     )
                 batch.append(row)
 
+            if complete and batch:
+                ids = [row.get("id") for row in batch]
+                if (
+                    any(type(row_id) is not int for row_id in ids)
+                    or ids != sorted(set(ids))
+                    or (rows and ids[0] <= rows[-1]["id"])
+                ):
+                    raise SyncError(f"Invalid or non-advancing {table} page at offset {offset}")
             rows.extend(batch)
-            if len(batch) < page_size:
+            # PostgREST can cap the page below the requested size. A complete
+            # read advances by the rows actually returned until an empty page.
+            if not batch or (not complete and len(batch) < page_size):
                 break
             offset += len(batch)
 
@@ -819,6 +870,10 @@ def extract_single_count(payload: Any, key: str, rpc_name: str, table: str) -> i
             f"{rpc_name} returned unexpected payload for {table}: {json.dumps(payload, sort_keys=True)}"
         )
     value = payload[0].get(key)
+    if table == OBSERVED_PROPERTIES:
+        if type(value) is not int or value < 0:
+            raise SyncError(f"{rpc_name} returned an invalid {key} for {table}")
+        return value
     try:
         return int(value or 0)
     except (TypeError, ValueError) as exc:
@@ -961,6 +1016,143 @@ def pk_tuple(row: Dict[str, Any], pk_columns: Sequence[str]) -> Tuple[Any, ...]:
     return tuple(row.get(col) for col in pk_columns)
 
 
+def comparable_json(value: Any) -> Any:
+    """Keep JSON Booleans distinct from numbers during semantic comparison."""
+    if isinstance(value, bool):
+        return (value,)
+    if isinstance(value, dict):
+        return {key: comparable_json(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [comparable_json(item) for item in value]
+    return value
+
+
+def observed_property_rows_by_id(
+    rows: Sequence[Dict[str, Any]], *, context: str
+) -> Dict[int, Dict[str, Any]]:
+    by_id: Dict[int, Dict[str, Any]] = {}
+    codes = set()
+    expected_columns = set(OBSERVED_PROPERTY_PROJECTION)
+    for row in rows:
+        if not isinstance(row, dict) or row.keys() != expected_columns:
+            raise SyncError(f"{context}: incomplete observed_properties row")
+        row_id = row["id"]
+        code = row["code"]
+        if type(row_id) is not int or row_id in by_id:
+            raise SyncError(f"{context}: invalid or duplicate observed_properties.id")
+        if not isinstance(code, str) or not code.strip() or code in codes:
+            raise SyncError(f"{context}: invalid or duplicate observed_properties.code for id={row_id}")
+        if type(row["poll_enabled"]) is not bool or type(row["public_display_enabled"]) is not bool:
+            raise SyncError(f"{context}: missing or invalid policy flags for id={row_id}")
+
+        comparable = dict(row)
+        for field in ("created_at", "updated_at"):
+            value = row[field]
+            if value is None or value in ("-infinity", "infinity"):
+                continue
+            try:
+                timestamp = datetime.fromisoformat(value)
+                if timestamp.tzinfo is None:
+                    raise ValueError("missing timestamp offset")
+            except (TypeError, ValueError) as exc:
+                raise SyncError(f"{context}: invalid {field} for observed_properties.id={row_id}") from exc
+            comparable[field] = timestamp
+        comparable["metadata"] = comparable_json(row["metadata"])
+        by_id[row_id] = comparable
+        codes.add(code)
+    return by_id
+
+
+def verify_observed_property_schema(
+    columns: Dict[str, List[ColumnMeta]], primary_keys: Dict[str, List[str]]
+) -> None:
+    if len(columns.get(OBSERVED_PROPERTIES, [])) != len(OBSERVED_PROPERTY_COLUMNS):
+        raise SyncError("observed_properties schema has an unexpected column count")
+    verify_schema_matches(
+        source_columns_by_table={OBSERVED_PROPERTIES: OBSERVED_PROPERTY_COLUMNS},
+        source_pk_by_table={OBSERVED_PROPERTIES: ["id"]},
+        dest_columns_by_table=columns,
+        dest_pk_by_table=primary_keys,
+        tables=[OBSERVED_PROPERTIES],
+    )
+
+
+def capture_observed_properties(src_client: PostgrestClient) -> ObservedPropertiesCapture:
+    payload = src_client.rpc(OBSERVED_PROPERTIES_CAPTURE_RPC, profile=PUBLIC_SCHEMA, args={})
+    if not isinstance(payload, dict) or not isinstance(payload.get("columns"), list):
+        raise SyncError("IngestDB observed_properties capture did not return schema metadata")
+    columns, _ = build_meta_maps(payload["columns"], [])
+    verify_observed_property_schema(columns, {OBSERVED_PROPERTIES: payload.get("primary_key")})
+    count = payload.get("row_count")
+    rows = payload.get("rows")
+    if type(count) is not int or count <= 0 or not isinstance(rows, list) or len(rows) != count:
+        raise SyncError("IngestDB observed_properties capture is empty or differs from its exact count")
+    try:
+        decoded = [json.loads(row, parse_float=Decimal) for row in rows]
+    except (ValueError, TypeError) as exc:
+        raise SyncError("IngestDB observed_properties capture returned invalid row JSON") from exc
+    by_id = observed_property_rows_by_id(decoded, context="IngestDB capture")
+    if list(by_id) != sorted(by_id):
+        raise SyncError("IngestDB observed_properties capture was not ordered by id")
+    return ObservedPropertiesCapture(rows, by_id)
+
+
+def verify_observed_property_mirror_rpcs(dst_client: PostgrestClient) -> None:
+    result = dst_client.rpc(CORE_SELECT_RPC, profile=PUBLIC_SCHEMA, args={
+        "p_table_name": OBSERVED_PROPERTIES,
+        "p_select_columns": OBSERVED_PROPERTY_PROJECTION,
+        "p_order_columns": ["id"],
+        "p_limit": 1,
+        "p_offset": 0,
+    })
+    if not isinstance(result, list) or len(result) > 1:
+        raise SyncError("ObsAQIDB observed_properties select RPC returned an invalid probe response")
+    if result:
+        row = result[0].get("row_data") if isinstance(result[0], dict) else None
+        if not isinstance(row, dict) or row.keys() != set(OBSERVED_PROPERTY_PROJECTION):
+            raise SyncError("ObsAQIDB observed_properties select RPC omitted required columns")
+
+    for rpc_name, args, count_key in (
+        (CORE_UPSERT_RPC, {"p_rows": [], "p_on_conflict_columns": ["id"]}, "rows_upserted"),
+        (CORE_DELETE_KEYS_RPC, {"p_keys": [], "p_pk_columns": ["id"]}, "rows_deleted"),
+    ):
+        result = dst_client.rpc(
+            rpc_name, profile=PUBLIC_SCHEMA, args={"p_table_name": OBSERVED_PROPERTIES, **args}
+        )
+        if extract_single_count(result, count_key, rpc_name, OBSERVED_PROPERTIES) != 0:
+            raise SyncError(f"ObsAQIDB {rpc_name} did not acknowledge the empty observed_properties probe")
+
+
+def mirror_observed_properties(
+    dst_client: PostgrestClient, capture: ObservedPropertiesCapture
+) -> Dict[int, Dict[str, Any]]:
+    for batch in chunks(capture.encoded_rows, UPSERT_BATCH_SIZE):
+        # Forward the SQL-produced row JSON without a float conversion.
+        args = json.dumps({"p_table_name": OBSERVED_PROPERTIES, "p_on_conflict_columns": ["id"]})
+        body = args[:-1] + ', "p_rows": [' + ",".join(batch) + "]}"
+        result = dst_client.request_json(
+            "POST", f"/rest/v1/rpc/{CORE_UPSERT_RPC}", profile=PUBLIC_SCHEMA,
+            encoded_payload=body.encode("utf-8"),
+        )
+        count = extract_single_count(result, "rows_upserted", CORE_UPSERT_RPC, OBSERVED_PROPERTIES)
+        if count != len(batch):
+            raise SyncError(f"ObsAQIDB observed_properties upsert acknowledged {count}/{len(batch)} rows")
+
+    destination_rows = dst_client.fetch_core_rows_via_rpc(
+        OBSERVED_PROPERTIES, select_columns=OBSERVED_PROPERTY_PROJECTION,
+        order_columns=["id"], complete=True,
+    )
+    by_id = observed_property_rows_by_id(destination_rows, context="ObsAQIDB readback")
+    for row_id, expected in capture.rows_by_id.items():
+        actual = by_id.get(row_id)
+        if actual is None:
+            raise SyncError(f"ObsAQIDB observed_properties readback missing id={row_id}")
+        mismatches = [field for field in OBSERVED_PROPERTY_PROJECTION if actual[field] != expected[field]]
+        if mismatches:
+            raise SyncError(f"ObsAQIDB observed_properties readback differs for id={row_id}: {mismatches}")
+    return by_id
+
+
 def as_int(value: Any, *, context: str) -> int:
     try:
         return int(value)
@@ -1003,6 +1195,7 @@ def collect_observed_properties_id_alignment(
 
     src_by_code = {observed_property_key(row): row for row in src_rows}
     dst_by_code = {observed_property_key(row): row for row in dst_rows}
+    src_ids = {as_int(row["id"], context="source observed_properties.id") for row in src_rows}
 
     missing_in_dst: List[Tuple[str, int]] = []
     extra_in_dst: List[Tuple[str, int]] = []
@@ -1014,6 +1207,8 @@ def collect_observed_properties_id_alignment(
         src_id = as_int(src_row.get("id"), context="source observed_properties.id") if src_row else None
         dst_id = as_int(dst_row.get("id"), context="destination observed_properties.id") if dst_row else None
         if src_id is None and dst_id is not None:
+            if dst_id in src_ids:
+                raise SyncError(f"Destination-only observed property occupies source id={dst_id}")
             extra_in_dst.append((code, dst_id))
         elif dst_id is None and src_id is not None:
             missing_in_dst.append((code, src_id))
@@ -1401,7 +1596,10 @@ def main() -> int:
         tables=PRIMARY_TABLES,
     )
 
-    print("Schema verification passed for all primary sync tables.")
+    verify_observed_property_schema(dest_columns, dest_pk)
+    observed_properties = capture_observed_properties(src_client)
+    verify_observed_property_mirror_rpcs(dst_client)
+    print("Schema verification passed for all primary sync tables and observed_properties.")
     if (os.getenv(REPAIR_OBSERVED_PROPERTIES_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}:
         repair_observed_properties_id_alignment(src_client=src_client, dst_client=dst_client)
     else:
@@ -1418,31 +1616,29 @@ def main() -> int:
         if not pk_columns:
             raise SyncError(f"{table}: no destination PK columns found")
 
-        order_expr = ",".join(f"{col}.asc" for col in pk_columns)
-
-        source_select_columns = explicit_select_columns(dest_columns, table)
-        source_rows = src_client.fetch_all_rows(
-            table,
-            profile=CORE_SCHEMA,
-            select=",".join(source_select_columns),
-            order=order_expr,
-        )
-
-        source_count = len(source_rows)
-        for batch in chunks(source_rows, UPSERT_BATCH_SIZE):
-            dst_client.upsert_core_rows_via_rpc(
+        if table == OBSERVED_PROPERTIES:
+            destination_properties = mirror_observed_properties(dst_client, observed_properties)
+            source_pk_set = {(row_id,) for row_id in observed_properties.rows_by_id}
+            dest_pk_set = {(row_id,) for row_id in destination_properties}
+            source_count = len(observed_properties.rows_by_id)
+        else:
+            order_expr = ",".join(f"{col}.asc" for col in pk_columns)
+            source_select_columns = explicit_select_columns(dest_columns, table)
+            source_rows = src_client.fetch_all_rows(
                 table,
-                rows=batch,
-                on_conflict_columns=pk_columns,
+                profile=CORE_SCHEMA,
+                select=",".join(source_select_columns),
+                order=order_expr,
             )
+            source_count = len(source_rows)
+            for batch in chunks(source_rows, UPSERT_BATCH_SIZE):
+                dst_client.upsert_core_rows_via_rpc(table, rows=batch, on_conflict_columns=pk_columns)
 
-        source_pk_set = {pk_tuple(row, pk_columns) for row in source_rows}
-        dst_pk_rows_before_delete = dst_client.fetch_core_rows_via_rpc(
-            table,
-            select_columns=pk_columns,
-            order_columns=pk_columns,
-        )
-        dest_pk_set = {pk_tuple(row, pk_columns) for row in dst_pk_rows_before_delete}
+            source_pk_set = {pk_tuple(row, pk_columns) for row in source_rows}
+            dst_pk_rows_before_delete = dst_client.fetch_core_rows_via_rpc(
+                table, select_columns=pk_columns, order_columns=pk_columns,
+            )
+            dest_pk_set = {pk_tuple(row, pk_columns) for row in dst_pk_rows_before_delete}
         missing_by_table[table] = sorted(dest_pk_set - source_pk_set)
         table_stats[table] = {
             "table": table,
@@ -1454,6 +1650,8 @@ def main() -> int:
         }
 
     # Phase 2: hard-delete rows missing in source in FK-safe reverse order.
+    if capture_observed_properties(src_client).rows_by_id != observed_properties.rows_by_id:
+        raise SyncError("IngestDB observed_properties changed during the mirror. Retry before any deletion.")
     for table in DELETE_ORDER:
         pk_columns = dest_pk.get(table, [])
         if not pk_columns:
@@ -1474,7 +1672,13 @@ def main() -> int:
             table,
             select_columns=pk_columns,
             order_columns=pk_columns,
+            complete=table == OBSERVED_PROPERTIES,
         )
+        if table == OBSERVED_PROPERTIES and (
+            deleted != len(missing_keys)
+            or {row["id"] for row in dst_pk_rows_after_delete} != observed_properties.rows_by_id.keys()
+        ):
+            raise SyncError("ObsAQIDB observed_properties keys diverged during deletion reconciliation")
         table_stats[table]["deleted"] = deleted
         table_stats[table]["destination_row_count_after_sync"] = len(dst_pk_rows_after_delete)
 
