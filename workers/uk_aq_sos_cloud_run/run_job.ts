@@ -32,6 +32,7 @@ import {
   isRecognizedSosDependencyFailure,
   type SosCloudRunChildResult,
 } from "./result_contract.ts";
+import { boundMessage } from "../../supabase/functions/ingest_sos/failure.ts";
 import { UK_AIR_HTML_BRIDGE_POLLUTANT_CODES } from "../../supabase/functions/ingest_sos/uk_aq_html_parser.ts";
 import {
   normalizeSosSelectedWorkRpcResponse,
@@ -962,7 +963,25 @@ function deriveRunSummary(ingestResponse: IngestResponse): {
     }
   }
 
-  return { runStatus, runMessage, payload };
+  return {
+    runStatus,
+    runMessage: withOutstandingRecovery(runMessage, payload),
+    payload,
+  };
+}
+
+/** Keeps known outstanding recovery hours visible without affecting the run. */
+function withOutstandingRecovery(
+  runMessage: string,
+  payload: Record<string, unknown> | null,
+): string {
+  const hours = toIntegerOrNull(payload?.recovery_unresolved_known) ?? 0;
+  if (hours <= 0) return runMessage;
+  const suffix = `; recent recovery ${payload?.recovery_status}, ${hours} ${
+    hours === 1 ? "hour" : "hours"
+  } outstanding`;
+  // Shorten the ordinary message, never the recovery detail.
+  return boundMessage(runMessage, 500 - suffix.length) + suffix;
 }
 
 async function resolveConnectorId(
@@ -1499,13 +1518,14 @@ async function appendRecentRecovery(
   Object.assign(payload, recovery);
   payload.observations_upserted =
     (toIntegerOrNull(payload.observations_upserted) ?? 0) + committed;
+  // Outstanding or deferred recovery work is reported by the recovery fields and
+  // run message. Only a recovery fault may change the ordinary run result.
   if (
-    recovery.recovery_status !== "disabled" &&
-    recovery.recovery_status !== "batch_complete" &&
+    recovery.recovery_status === "failed" &&
     !isRecognizedSosDependencyFailure(response) && response.ok
   ) {
     payload.partial = true;
-    payload.stopped_reason ??= `recovery_${String(recovery.recovery_status)}`;
+    payload.stopped_reason ??= "recovery_failed";
     response.status = 207;
   }
   response.raw = JSON.stringify(payload);
@@ -1546,7 +1566,10 @@ async function recordSkippedRun(
   if (!RECOVERY_CONFIG.enabled) body.reason = runMessage;
   if (RECOVERY_CONFIG.enabled) {
     runStatus = body.partial === true ? "partial" : "succeeded";
-    runMessage = `${runMessage}; recent recovery ${body.recovery_status}`;
+    const outstandingMessage = withOutstandingRecovery(runMessage, body);
+    runMessage = outstandingMessage === runMessage
+      ? `${runMessage}; recent recovery ${body.recovery_status}`
+      : outstandingMessage;
     body.run_status = runStatus;
     body.run_message = runMessage;
     ingestResponse.status = body.partial === true ? 207 : 200;

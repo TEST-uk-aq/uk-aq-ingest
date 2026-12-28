@@ -11,6 +11,9 @@ import {
 import { boundMessage } from "../../supabase/functions/ingest_sos/failure.ts";
 
 const HOUR = 3_600_000;
+// A native response holds only the requested timeseries_ref, so its points are
+// matched by this fixed key rather than by an HTML pollutant code.
+const NATIVE_SERIES_KEY = "native_sos";
 // This is persisted in the existing run record, never in successful-poll state.
 export type SosRecoveryState = {
   version: 1;
@@ -208,13 +211,18 @@ export async function recoverSosRecentGaps(
     ) {
       throw new Error("SOS recovery bridge station identity mismatch.");
     }
+    // HTML route only: the native route uses each row's own timeseries_ref.
     // Resolve independently for EACH observation day, including validity and
     // ambiguity. A current bridge is not authority for a previous UTC day.
     const mappingByDay = new Map<
       string,
       ReturnType<typeof resolveUkAirHtmlMappings>
     >();
-    for (let dayMs = Date.parse(fromDay); dayMs <= to; dayMs += 24 * HOUR) {
+    for (
+      let dayMs = Date.parse(fromDay);
+      !primaryAvailable && dayMs <= to;
+      dayMs += 24 * HOUR
+    ) {
       const day = new Date(dayMs).toISOString().slice(0, 10);
       mappingByDay.set(
         day,
@@ -291,19 +299,34 @@ export async function recoverSosRecentGaps(
       let deferredByLimit = false;
       const points: RecoveryPoint[] = [];
       let rowMissing = 0;
+      // Nothing can be requested without the source reference. Leave this row's
+      // gaps outstanding, use no request slot and carry on with the other rows.
+      const nativeRefMissing = primaryAvailable && !row.timeseries_ref;
+      if (nativeRefMissing && gapTimes.length) {
+        summary.recovery_source_failures =
+          Number(summary.recovery_source_failures) + 1;
+        summary.recovery_error =
+          `Missing timeseries_ref for SOS recovery timeseries ${row.id}.`;
+      }
       for (const [day, timestamps] of gaps) {
         rowMissing += timestamps.length;
-        const work = mappingByDay.get(day)?.mappedWork.find((item) =>
-          item.timeseries.id === row.id
-        );
-        if (!work) {
-          summary.recovery_mapping_unavailable =
-            Number(summary.recovery_mapping_unavailable) + timestamps.length;
-          continue;
+        if (nativeRefMissing) continue;
+        let site = `sos_${row.id}`;
+        let seriesKey = NATIVE_SERIES_KEY;
+        if (!primaryAvailable) {
+          const work = mappingByDay.get(day)?.mappedWork.find((item) =>
+            item.timeseries.id === row.id
+          );
+          if (!work) {
+            summary.recovery_mapping_unavailable =
+              Number(summary.recovery_mapping_unavailable) + timestamps.length;
+            continue;
+          }
+          // The current authorised HTML route cannot request earlier UTC days.
+          if (day !== toDay) continue;
+          site = work.siteRef;
+          seriesKey = work.pollutantCode;
         }
-        // The current authorised HTML route cannot request earlier UTC days.
-        if (!primaryAvailable && day !== toDay) continue;
-        const site = primaryAvailable ? `sos_${row.id}` : work.siteRef;
         if (!pages.has(site)) {
           const prior = state.sites[site];
           if (prior && prior.after > now && !currentRunSites.has(site)) {
@@ -350,8 +373,8 @@ export async function recoverSosRecentGaps(
                 unknownSeriesNames: [],
                 rejectedSeriesCount: 0,
                 series: [{
-                  htmlSeriesName: "native_sos",
-                  pollutantCode: work.pollutantCode,
+                  htmlSeriesName: NATIVE_SERIES_KEY,
+                  pollutantCode: NATIVE_SERIES_KEY,
                   writeEnabled: true,
                   points: native.filter((point) => point.value !== null).map((
                     point,
@@ -412,10 +435,10 @@ export async function recoverSosRecentGaps(
         }
         const parsed = pages.get(site);
         if (
-          !parsed || parsed.ambiguousPollutantCodes.includes(work.pollutantCode)
+          !parsed || parsed.ambiguousPollutantCodes.includes(seriesKey)
         ) continue;
         const source = parsed.series.find((item) =>
-          item.pollutantCode === work.pollutantCode
+          item.pollutantCode === seriesKey
         );
         if (!source?.writeEnabled) continue;
         const wanted = new Set(timestamps);
