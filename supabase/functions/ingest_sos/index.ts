@@ -37,6 +37,8 @@ import {
   runtimeBudgetStopObserved,
   type RuntimeDeadlineFailureSummary,
   SosFetchFailure,
+  SosMidRunFailover,
+  SosSourceCancelledError,
 } from "./failure.ts";
 import {
   fetchUkAirHtmlPage,
@@ -478,11 +480,22 @@ serve(async (req) => {
   const runtimeDeadline = runStartedAt + maxRuntimeSeconds * 1000;
   const shouldStop = () => Date.now() >= runtimeDeadline;
   let timeBudgetHit = false;
-  let individualTimeseriesErrorCount = 0;
+  const individualErrorTimeseriesIds = new Set<number>();
   let selectedWorkIncomplete = false;
   const runtimeDeadlineFailures: RuntimeDeadlineFailureSummary = {
     count: 0,
     timeseriesSample: [],
+  };
+  const runtimeDeadlineTimeseriesIds = new Set<number>();
+  // After a mid-run failover the same timeseries can meet the deadline on both routes.
+  const recordRuntimeDeadlineFailure = (timeseriesId: number) => {
+    if (runtimeDeadlineTimeseriesIds.has(timeseriesId)) return;
+    runtimeDeadlineTimeseriesIds.add(timeseriesId);
+    addRuntimeDeadlineFailure(
+      runtimeDeadlineFailures,
+      timeseriesId,
+      RUNTIME_DEADLINE_TIMESERIES_SAMPLE_LIMIT,
+    );
   };
   const logFallbackDiagnostic = (
     level: "info" | "warn",
@@ -629,15 +642,26 @@ serve(async (req) => {
         const now = new Date();
         const windowStart = boundedStart(new Date(now.getTime() - pollWindow * 60 * 60 * 1000));
         const connectorForRun = connector;
+        // Upstream failure that moved this run to the HTML fallback: the probe
+        // failure, or the failure that reached the mid-run failover limit.
         let htmlFallbackProbeFailure: SosFetchFailure | null = null;
+        const midRunFailover = new SosMidRunFailover(
+          isUkAirHtmlFallbackProbeFailure,
+        );
 
         const recordUnrecoveredProbeFailure = async (
           failure: SosFetchFailure,
         ) => {
           const upstreamStatus = failure.upstreamStatus;
           const connectorHttpStatus = connectorHttpStatusForProbe(failure);
-          errors.push(`upstream_probe_failed:${upstreamStatus ?? "unknown"}`);
-          log.warn("UK-AIR SOS upstream probe failure was not recovered.", {
+          errors.push(
+            `${
+              midRunFailover.triggerFailure
+                ? "upstream_mid_run_failed"
+                : "upstream_probe_failed"
+            }:${upstreamStatus ?? "unknown"}`,
+          );
+          log.warn("UK-AIR SOS upstream failure was not recovered.", {
             connector_id: connectorForRun.id,
             upstream_status: upstreamStatus,
             upstream_failure_kind: failure.kind,
@@ -647,7 +671,7 @@ serve(async (req) => {
           await errorLogger.logError({
             source: "edge",
             severity: "error",
-            message: "UK-AIR SOS upstream probe failure was not recovered.",
+            message: "UK-AIR SOS upstream failure was not recovered.",
             context: {
               connector_id: connectorForRun.id,
               upstream_status: upstreamStatus,
@@ -739,6 +763,7 @@ serve(async (req) => {
           const successfullyPolledTimeseriesIds = new Set<number>();
           const checkpointWriteFailedTimeseriesIds = new Set<number>();
           let htmlFallbackIncomplete = false;
+          let htmlFallbackRecoveredCount = 0;
           const beforeRecencyFilter = series.length;
           const withRecentLastValue = series.filter((row) => {
             if (!row.last_value_at) {
@@ -962,7 +987,7 @@ serve(async (req) => {
           };
 
           if (!htmlFallbackProbeFailure) {
-            timeBudgetHit = await runPool(
+            const nativePoolStopped = await runPool(
               series,
               CONCURRENCY_LIMIT,
               async (row) => {
@@ -975,14 +1000,10 @@ serve(async (req) => {
                 } catch (error) {
                   const failure = asSosFetchFailure(error);
                   if (isRuntimeDeadlineFailure(failure)) {
-                    addRuntimeDeadlineFailure(
-                      runtimeDeadlineFailures,
-                      row.id,
-                      RUNTIME_DEADLINE_TIMESERIES_SAMPLE_LIMIT,
-                    );
+                    recordRuntimeDeadlineFailure(row.id);
                   } else {
                     errors.push(`${row.id}:request_preflight_failed`);
-                    individualTimeseriesErrorCount += 1;
+                    individualErrorTimeseriesIds.add(row.id);
                     selectedWorkIncomplete = true;
                   }
                   return;
@@ -992,10 +1013,12 @@ serve(async (req) => {
                     [row.station_id],
                     new Date().toISOString(),
                   );
+                  // The failover may have started while the marker was written.
+                  if (midRunFailover.triggerFailure) return;
                   attemptedStationIds.add(row.station_id);
                 } catch (error) {
                   errors.push(`${row.id}:station_attempt_record_failed`);
-                  individualTimeseriesErrorCount += 1;
+                  individualErrorTimeseriesIds.add(row.id);
                   selectedWorkIncomplete = true;
                   console.warn(
                     `Station attempt persistence failed for timeseries ${row.id}: ${boundMessage(error)}`,
@@ -1019,13 +1042,24 @@ serve(async (req) => {
                 }
                 try {
                   const sourceId = row.timeseries_ref || String(row.id);
-                  const data = await fetchJson(
-                    baseUrl,
-                    `/timeseries/${encodeURIComponent(sourceId)}/getData`,
-                    { timespan: `${boundedStart(windowStart).toISOString()}/${now.toISOString()}`, format: "tvp" },
-                    rawRecorder,
-                    { deadlineMs: runtimeDeadline, initialRequestStart: requestStart },
-                  );
+                  let data: any;
+                  try {
+                    data = await fetchJson(
+                      baseUrl,
+                      `/timeseries/${encodeURIComponent(sourceId)}/getData`,
+                      { timespan: `${boundedStart(windowStart).toISOString()}/${now.toISOString()}`, format: "tvp" },
+                      rawRecorder,
+                      {
+                        deadlineMs: runtimeDeadline,
+                        initialRequestStart: requestStart,
+                        cancelSignal: midRunFailover.signal,
+                      },
+                    );
+                  } catch (fetchError) {
+                    midRunFailover.recordFetchError(fetchError);
+                    throw fetchError;
+                  }
+                  midRunFailover.recordResponse();
                   const points = parseDatapoints(data?.values, row.id).filter((point) => eligibleObservation(point.observed_at));
                   await writeObservationPoints(
                     row.id,
@@ -1045,6 +1079,7 @@ serve(async (req) => {
                   successfullyPolledTimeseriesIds.add(Number(row.id));
                   successfullyPolledStationIds.add(row.station_id);
                 } catch (err) {
+                  if (err instanceof SosSourceCancelledError) return;
                   selectedWorkIncomplete = true;
                   if (isIngestDbObservationWriteError(err)) {
                     const writeError = err as {
@@ -1060,18 +1095,14 @@ serve(async (req) => {
                   }
                   const failure = asSosFetchFailure(err);
                   if (isRuntimeDeadlineFailure(failure)) {
-                    addRuntimeDeadlineFailure(
-                      runtimeDeadlineFailures,
-                      row.id,
-                      RUNTIME_DEADLINE_TIMESERIES_SAMPLE_LIMIT,
-                    );
+                    recordRuntimeDeadlineFailure(row.id);
                     return;
                   }
                   if (failure.upstreamStatus === 502) {
                     gateway502Failures += 1;
                   }
                   if (isIndividuallyReportedTimeseriesFailure(failure)) {
-                    individualTimeseriesErrorCount += 1;
+                    individualErrorTimeseriesIds.add(row.id);
                   }
                   errors.push(`${row.id}: upsert_failed`);
                   console.warn(`Poll failed for ${row.id}: ${failure.message}`);
@@ -1095,9 +1126,40 @@ serve(async (req) => {
                   });
                 }
               },
-              shouldStop,
+              () => shouldStop() || midRunFailover.triggerFailure !== null,
             );
-          } else {
+            // Stopping for the failover is not a runtime-budget stop.
+            timeBudgetHit = nativePoolStopped &&
+              (!midRunFailover.triggerFailure || shouldStop());
+
+            if (midRunFailover.triggerFailure) {
+              htmlFallbackProbeFailure = midRunFailover.triggerFailure;
+              logFallbackDiagnostic(
+                "warn",
+                "UK-AIR SOS failing during polling; switching to HTML fallback.",
+                {
+                  connector_id: connector.id,
+                  consecutive_failures: midRunFailover.consecutiveFailures,
+                  native_polled_timeseries: successfullyPolledTimeseriesIds.size,
+                  fallback_timeseries: series.length -
+                    successfullyPolledTimeseriesIds.size,
+                  upstream_status: htmlFallbackProbeFailure.upstreamStatus,
+                  upstream_failure_kind: htmlFallbackProbeFailure.kind,
+                  upstream_error: htmlFallbackProbeFailure.message,
+                },
+              );
+            }
+          }
+
+          if (htmlFallbackProbeFailure) {
+            // Everything selected after a probe failure; after a mid-run failover,
+            // only the timeseries that native SOS did not poll successfully.
+            const fallbackSeries = series.filter((row) =>
+              !successfullyPolledTimeseriesIds.has(Number(row.id))
+            );
+            const nativePolledCount = successfullyPolledTimeseriesIds.size;
+            const nativeObservationsUpserted = observationsUpserted;
+            const nativeChangedTimeseriesCount = changedTimeseriesIds.size;
             const currentUtcDay = new Date().toISOString().slice(0, 10);
             const fallbackFailedTimeseriesIds = new Set<number>();
             const recordFallbackTimeseriesFailure = (
@@ -1108,7 +1170,7 @@ serve(async (req) => {
               if (fallbackFailedTimeseriesIds.has(timeseriesId)) return;
               fallbackFailedTimeseriesIds.add(timeseriesId);
               errors.push(`${timeseriesId}:html_fallback_${reason}`);
-              if (individual) individualTimeseriesErrorCount += 1;
+              if (individual) individualErrorTimeseriesIds.add(timeseriesId);
             };
 
             try {
@@ -1123,7 +1185,10 @@ serve(async (req) => {
               const bridgeRows: UkAirHtmlBridgeRow[] = compactSelectedWork
                 ? compactSelectedWork.bridgeRows
                 : await loadUkAirHtmlBridgeRows(currentUtcDay);
-              const mapping = resolveUkAirHtmlMappings(series, bridgeRows);
+              const mapping = resolveUkAirHtmlMappings(
+                fallbackSeries,
+                bridgeRows,
+              );
               for (const id of mapping.unmappedTimeseriesIds) {
                 recordFallbackTimeseriesFailure(id, "unmapped");
               }
@@ -1145,7 +1210,7 @@ serve(async (req) => {
               }
               logFallbackDiagnostic("info", "UK-AIR HTML fallback mapping resolved.", {
                 current_utc_day: currentUtcDay,
-                selected_timeseries: series.length,
+                selected_timeseries: fallbackSeries.length,
                 bridge_rows: bridgeRows.length,
                 mapped_timeseries: mapping.mappedWork.length,
                 unmapped_timeseries: mapping.unmappedTimeseriesIds.length,
@@ -1163,7 +1228,7 @@ serve(async (req) => {
               });
 
               const siteEntries = Array.from(workBySite.entries());
-              timeBudgetHit = await runPool(
+              const fallbackPoolStopped = await runPool(
                 siteEntries,
                 CONCURRENCY_LIMIT,
                 async ([siteRef, siteWork]) => {
@@ -1347,11 +1412,7 @@ serve(async (req) => {
                         }
                         const failure = asSosFetchFailure(error);
                         if (isRuntimeDeadlineFailure(failure)) {
-                          addRuntimeDeadlineFailure(
-                            runtimeDeadlineFailures,
-                            work.timeseries.id,
-                            RUNTIME_DEADLINE_TIMESERIES_SAMPLE_LIMIT,
-                          );
+                          recordRuntimeDeadlineFailure(work.timeseries.id);
                           recordFallbackTimeseriesFailure(
                             work.timeseries.id,
                             "runtime_deadline",
@@ -1399,11 +1460,7 @@ serve(async (req) => {
                     const isRuntimeDeadline = isRuntimeDeadlineFailure(failure);
                     for (const work of siteWork) {
                       if (isRuntimeDeadline) {
-                        addRuntimeDeadlineFailure(
-                          runtimeDeadlineFailures,
-                          work.timeseries.id,
-                          RUNTIME_DEADLINE_TIMESERIES_SAMPLE_LIMIT,
-                        );
+                        recordRuntimeDeadlineFailure(work.timeseries.id);
                       }
                       recordFallbackTimeseriesFailure(
                         work.timeseries.id,
@@ -1446,8 +1503,9 @@ serve(async (req) => {
                 },
                 shouldStop,
               );
+              timeBudgetHit = timeBudgetHit || fallbackPoolStopped;
             } catch (error) {
-              for (const row of series) {
+              for (const row of fallbackSeries) {
                 recordFallbackTimeseriesFailure(
                   row.id,
                   "bridge_lookup_failed",
@@ -1458,21 +1516,31 @@ serve(async (req) => {
                 "UK-AIR HTML fallback could not resolve bridge mappings.",
                 {
                   current_utc_day: currentUtcDay,
-                  selected_timeseries: series.length,
+                  selected_timeseries: fallbackSeries.length,
                   error: boundMessage(error),
                 },
               );
             }
+            htmlFallbackRecoveredCount = successfullyPolledTimeseriesIds.size -
+              nativePolledCount;
             htmlFallbackIncomplete = successfullyPolledTimeseriesIds.size <
               series.length;
+            if (midRunFailover.triggerFailure) {
+              // Native failures that the fallback recovered are not run errors.
+              for (const timeseriesId of successfullyPolledTimeseriesIds) {
+                individualErrorTimeseriesIds.delete(timeseriesId);
+              }
+            }
             logFallbackDiagnostic("info", "UK-AIR HTML fallback completed.", {
               current_utc_day: currentUtcDay,
-              selected_timeseries: series.length,
-              recovered_timeseries: successfullyPolledTimeseriesIds.size,
+              selected_timeseries: fallbackSeries.length,
+              recovered_timeseries: htmlFallbackRecoveredCount,
               failed_timeseries: fallbackFailedTimeseriesIds.size,
-              observations_upserted: observationsUpserted,
-              timeseries_updated: changedTimeseriesIds.size,
-              outcome: successfullyPolledTimeseriesIds.size === 0
+              observations_upserted: observationsUpserted -
+                nativeObservationsUpserted,
+              timeseries_updated: changedTimeseriesIds.size -
+                nativeChangedTimeseriesCount,
+              outcome: htmlFallbackRecoveredCount === 0
                 ? "unrecovered"
                 : htmlFallbackIncomplete
                 ? "partial"
@@ -1569,7 +1637,8 @@ serve(async (req) => {
               }
             }
 
-            const hardGateway502Failure = gateway502Failures > 0 && polled === 0;
+            const hardGateway502Failure = !htmlFallbackProbeFailure &&
+              gateway502Failures > 0 && polled === 0;
             const checkpointWriteFailureCount = checkpointWriteFailedTimeseriesIds.size;
             const checkpointWriteFailedTimeseriesSample = [...checkpointWriteFailedTimeseriesIds]
               .sort((left, right) => left - right)
@@ -1594,9 +1663,12 @@ serve(async (req) => {
               run_message: hardGateway502Failure
                 ? "HTTP 502 Gateway Failure"
                 : htmlFallbackProbeFailure
-                ? htmlFallbackIncomplete
-                  ? "UK-AIR HTML fallback partially recovered SOS probe failure"
-                  : "UK-AIR HTML fallback recovered SOS probe failure"
+                ? midRunFailover.triggerFailure &&
+                    htmlFallbackRecoveredCount === 0
+                  ? "UK-AIR HTML fallback recovered nothing after SOS upstream failure"
+                  : htmlFallbackIncomplete
+                  ? "UK-AIR HTML fallback partially recovered SOS upstream failure"
+                  : "UK-AIR HTML fallback recovered SOS upstream failure"
                 : checkpointWriteFailed
                 ? "One or more required successful-timeseries checkpoint writes failed or were unconfirmed."
                 : null,
@@ -1616,7 +1688,7 @@ serve(async (req) => {
               observs_flushes: observsFlushes,
               http_502_failures: gateway502Failures,
               errors,
-              individual_error_count: individualTimeseriesErrorCount,
+              individual_error_count: individualErrorTimeseriesIds.size,
               runtime_deadline_failure_count: runtimeDeadlineFailures.count,
               runtime_deadline_timeseries_sample:
                 runtimeDeadlineFailures.timeseriesSample,
@@ -1768,6 +1840,7 @@ type FetchJsonOptions = {
   attempts?: number;
   deadlineMs?: number;
   initialRequestStart?: FetchRequestStart;
+  cancelSignal?: AbortSignal;
 };
 
 type FetchRequestStart = {
@@ -1840,8 +1913,18 @@ function createRawRecorder(): RawRecorder {
   return recorder;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Resolves after `ms`, or as soon as `cancelSignal` aborts. */
+function sleep(ms: number, cancelSignal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (cancelSignal?.aborted) return resolve();
+    const finish = () => {
+      clearTimeout(timer);
+      cancelSignal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    cancelSignal?.addEventListener("abort", finish, { once: true });
+  });
 }
 
 function errorMessage(error: unknown): string {
@@ -2706,18 +2789,28 @@ async function fetchJson(
   }
   const attempts = clampPositiveInt(options?.attempts ?? FETCH_RETRY_ATTEMPTS, FETCH_RETRY_ATTEMPTS);
   const deadlineMs = options?.deadlineMs;
+  const cancelSignal = options?.cancelSignal;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (cancelSignal?.aborted) throw new SosSourceCancelledError();
     const requestStart = attempt === 1 && options?.initialRequestStart
       ? options.initialRequestStart
       : prepareSosRequestStart(deadlineMs);
     const { timeoutMs, timeoutKind } = requestStart;
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const cancelRequest = () => controller.abort(new SosSourceCancelledError());
+    cancelSignal?.addEventListener("abort", cancelRequest, { once: true });
+    const throwIfCancelled = () => {
+      if (controller.signal.reason instanceof SosSourceCancelledError) {
+        throw controller.signal.reason;
+      }
+    };
     try {
       let resp: Response;
       try {
         resp = await fetch(url.toString(), { signal: controller.signal });
       } catch (err) {
+        throwIfCancelled();
         if (controller.signal.aborted) {
           throw new SosFetchFailure({
             kind: timeoutKind,
@@ -2751,6 +2844,7 @@ async function fetchJson(
           ? await resp.json()
           : await resp.text();
       } catch (error) {
+        throwIfCancelled();
         throw new SosFetchFailure({
           kind: controller.signal.aborted ? timeoutKind : "unknown",
           message: `SOS response body failed (HTTP ${resp.status} headers received): ${boundMessage(error)}`,
@@ -2759,6 +2853,7 @@ async function fetchJson(
       if (recorder) recorder.recordResponse(path, params, resp.status, payload);
       return payload;
     } catch (err) {
+      if (err instanceof SosSourceCancelledError) throw err;
       const failure = asSosFetchFailure(err);
       const shouldRetry = attempt < attempts && isRetryableFetchFailure(failure);
       if (!shouldRetry) {
@@ -2783,9 +2878,10 @@ async function fetchJson(
           reason: failure.message,
         });
       }
-      await sleep(retryDelayMs);
+      await sleep(retryDelayMs, cancelSignal);
     } finally {
       clearTimeout(timeout);
+      cancelSignal?.removeEventListener("abort", cancelRequest);
     }
   }
   throw new Error(`UK-AIR SOS fetch exhausted retries for ${path}.`);

@@ -88,3 +88,59 @@ export function addRuntimeDeadlineFailure(
     summary.timeseriesSample.push(timeseriesId);
   }
 }
+
+/** Consecutive failed timeseries that stop native SOS polling for the run. */
+export const SOS_FAILOVER_CONSECUTIVE_FAILURE_LIMIT = 10;
+
+/**
+ * Native source request abandoned because of a mid-run failover. This is not an
+ * upstream failure: it is never retried, logged as a failed timeseries or counted.
+ */
+export class SosSourceCancelledError extends Error {
+  constructor() {
+    super("UK-AIR SOS request cancelled by mid-run failover.");
+    this.name = "SosSourceCancelledError";
+  }
+}
+
+/**
+ * Counts consecutive failed timeseries in completion order. Reaching the limit
+ * keeps the failure that reached it and aborts `signal`; later outcomes are ignored.
+ */
+export class SosMidRunFailover {
+  consecutiveFailures = 0;
+  triggerFailure: SosFetchFailure | null = null;
+  readonly #controller = new AbortController();
+  readonly #isEligibleFailure: (failure: SosFetchFailure) => boolean;
+
+  constructor(isEligibleFailure: (failure: SosFetchFailure) => boolean) {
+    this.#isEligibleFailure = isEligibleFailure;
+  }
+
+  get signal(): AbortSignal {
+    return this.#controller.signal;
+  }
+
+  recordResponse(): void {
+    if (!this.triggerFailure) this.consecutiveFailures = 0;
+  }
+
+  /** Accepts the final outcome of a source fetch, after its retries. */
+  recordFetchError(error: unknown): void {
+    if (this.triggerFailure || error instanceof SosSourceCancelledError) return;
+    const failure = asSosFetchFailure(error);
+    if (isRuntimeDeadlineFailure(failure)) return;
+    if (this.#isEligibleFailure(failure)) {
+      this.consecutiveFailures += 1;
+      if (
+        this.consecutiveFailures >= SOS_FAILOVER_CONSECUTIVE_FAILURE_LIMIT
+      ) {
+        this.triggerFailure = failure;
+        this.#controller.abort();
+      }
+    } else if (failure.upstreamStatus !== null) {
+      // A completed non-5xx HTTP response shows that the upstream is answering.
+      this.consecutiveFailures = 0;
+    }
+  }
+}
