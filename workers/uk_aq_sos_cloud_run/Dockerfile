@@ -18,6 +18,7 @@ COPY supabase/functions/ingest_sos/sos_datapoints.ts /app/runtime/ingest_sos/sos
 COPY supabase/functions/ingest_sos/run_metrics.ts /app/runtime/ingest_sos/run_metrics.ts
 COPY supabase/functions/ingest_sos/sos_database.ts /app/runtime/ingest_sos/sos_database.ts
 COPY supabase/functions/ingest_sos/selected_work.ts /app/runtime/ingest_sos/selected_work.ts
+COPY supabase/functions/ingest_sos/poll_policy.ts /app/runtime/ingest_sos/poll_policy.ts
 COPY supabase/functions/ingest_sos/uk_aq_html_fallback.ts /app/runtime/ingest_sos/uk_aq_html_fallback.ts
 COPY supabase/functions/ingest_sos/uk_aq_html_parser.ts /app/runtime/ingest_sos/uk_aq_html_parser.ts
 COPY supabase/functions/_shared/retention.mjs /app/runtime/_shared/retention.mjs
@@ -33,6 +34,7 @@ COPY supabase/functions/_shared/fetch_egress_patch.ts /app/supabase/functions/_s
 COPY supabase/functions/_shared/egress_metrics.ts /app/supabase/functions/_shared/egress_metrics.ts
 COPY supabase/functions/_shared/service_egress_metrics.ts /app/supabase/functions/_shared/service_egress_metrics.ts
 COPY supabase/functions/ingest_sos/selected_work.ts /app/supabase/functions/ingest_sos/selected_work.ts
+COPY supabase/functions/ingest_sos/poll_policy.ts /app/supabase/functions/ingest_sos/poll_policy.ts
 COPY supabase/functions/ingest_sos/uk_aq_html_parser.ts /app/supabase/functions/ingest_sos/uk_aq_html_parser.ts
 COPY supabase/functions/ingest_sos/uk_aq_html_fallback.ts /app/supabase/functions/ingest_sos/uk_aq_html_fallback.ts
 COPY supabase/functions/ingest_sos/failure.ts /app/supabase/functions/ingest_sos/failure.ts

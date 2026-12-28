@@ -22,6 +22,8 @@ export type UkAirHtmlSelectedTimeseries = {
   station_id: number;
   last_value_at: string | null;
   uom: string | null;
+  observed_property_code?: string;
+  timeseries_ref?: string | null;
 };
 
 export type UkAirHtmlRequestStart = {
@@ -104,6 +106,18 @@ export function resolveUkAirHtmlMappings(
       row.valid_from_day_utc == null ? null : String(row.valid_from_day_utc),
       row.valid_to_day_utc == null ? null : String(row.valid_to_day_utc),
     ]);
+    const selected = selectedById.get(timeseriesId);
+    const sourceRef = asString(row.timeseries_ref);
+    if (
+      selected?.observed_property_code !== undefined &&
+      (selected.observed_property_code !== pollutantCode ||
+        positiveInteger(row.station_id) !== selected.station_id ||
+        (selected.timeseries_ref && sourceRef &&
+          sourceRef !== selected.timeseries_ref))
+    ) {
+      invalidMappingTimeseriesIds.add(timeseriesId);
+      continue;
+    }
     const candidates = candidatesByTimeseries.get(timeseriesId) ?? new Map();
     candidates.set(signature, { siteRef, pollutantCode });
     candidatesByTimeseries.set(timeseriesId, candidates);
@@ -209,7 +223,10 @@ export async function fetchUkAirHtmlPage(
 ): Promise<{ html: string; status: number; durationMs: number }> {
   const url = new URL(DATA_PLOT_URL);
   url.searchParams.set("site_id", siteRef);
-  if (!Number.isInteger(attempts) || attempts < 1 || attempts > FETCH_RETRY_ATTEMPTS) {
+  if (
+    !Number.isInteger(attempts) || attempts < 1 ||
+    attempts > FETCH_RETRY_ATTEMPTS
+  ) {
     throw new Error("Invalid bounded UK-AIR HTML request options.");
   }
   url.searchParams.set("days", "0");

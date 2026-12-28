@@ -64,6 +64,20 @@ import {
   type SosSelectedTimeseriesMetadata,
 } from "./selected_work.ts";
 
+import {
+  assertSosEligible,
+  matchSosRequestedPhenomena,
+  parseSosPolicy,
+  parseSosPollutantScope,
+  parseSosScopeIds,
+  readSosEligibleSeries,
+  SOS_LOCAL_RUN_POLICY,
+  SOS_PHENOMENON_FILTER_PROJECTION,
+  SOS_POLICY_RPC,
+  SOS_POLICY_SERIES_RPC,
+  type SosPolicySnapshot,
+} from "./poll_policy.ts";
+
 type PollRequest = {
   connector_id?: string;
   connector_code?: string;
@@ -72,6 +86,7 @@ type PollRequest = {
   pollutants?: string[] | string;
   timeseries_ids?: string[] | string;
   timeseries_limit?: number;
+  sos_checkpoint_selection?: unknown;
   selected_timeseries?: unknown;
   uk_air_html_bridge_rows?: unknown;
   uk_air_html_bridge_day_utc?: unknown;
@@ -123,7 +138,6 @@ const FETCH_RETRY_BACKOFF_MAX_MS = 30_000;
 const RETRYABLE_FETCH_STATUSES = new Set([429, 500, 502, 503, 504]);
 const DEFAULT_BOOTSTRAP_NULL_LAST_VALUE_BATCH = 50;
 const DEFAULT_OBSERVS_BUFFER_FLUSH_ROWS = 5000;
-const PAGE_SIZE = 1000;
 const CONCURRENCY_LIMIT = 5;
 const RUNTIME_DEADLINE_TIMESERIES_SAMPLE_LIMIT = 10;
 
@@ -435,6 +449,8 @@ addEventListener("unhandledrejection", (event) => {
   );
 });
 
+const LOCAL_RUN_POLICY = Deno.env.get(SOS_LOCAL_RUN_POLICY);
+
 serve(async (req) => {
   if (req.method !== "POST") {
     return new Response("Method not allowed", { status: 405 });
@@ -473,6 +489,7 @@ serve(async (req) => {
   let requestedPollutants: string[] | undefined;
   let requestedLimit: number | undefined;
   let requestedTimeseriesIds: number[] | undefined;
+  let edgeSelectedIds: number[] | undefined;
   const runStartedAt = Date.now();
   const maxRuntimeSeconds = Number.isFinite(SOS_MAX_RUNTIME_SECONDS)
     ? Math.max(30, SOS_MAX_RUNTIME_SECONDS)
@@ -527,23 +544,23 @@ serve(async (req) => {
       requestedConnectorCode = asString(payload?.connector_code) || SOS_CONNECTOR_CODE;
       requestedConnectorLabel = asString(payload?.connector_label) || SOS_SERVICE_LABEL;
       requestedWindowHours = asNumber(payload?.window_hours, undefined);
-      requestedPollutants = parseList(payload?.pollutants);
+      requestedPollutants = parseSosPollutantScope(payload?.pollutants) ?? undefined;
       requestedLimit = asNumber(payload?.timeseries_limit, undefined);
-      const requestedTimeseriesTokens = parseList(payload?.timeseries_ids);
-      requestedTimeseriesIds = parsePositiveIntList(payload?.timeseries_ids);
-      if (
-        requestedTimeseriesTokens?.length &&
-        (!requestedTimeseriesIds || requestedTimeseriesIds.length < requestedTimeseriesTokens.length)
-      ) {
-        log.warn("Ignored non-numeric timeseries_ids tokens.", {
-          requested_tokens: requestedTimeseriesTokens.length,
-          accepted_ids: requestedTimeseriesIds?.length ?? 0,
-        });
+      requestedTimeseriesIds = parseSosScopeIds(payload?.timeseries_ids) ?? undefined;
+      const localSnapshot = LOCAL_RUN_POLICY;
+      const compactSelectedWork = readSosCompactChildPayload(payload ?? {}, requestedTimeseriesIds);
+      if (Boolean(compactSelectedWork) !== (localSnapshot !== undefined)) {
+        throw new Error("SOS compact work is restricted to the claimed local run.");
       }
-      const compactSelectedWork = readSosCompactChildPayload(
-        payload ?? {},
-        requestedTimeseriesIds,
-      );
+      const checkpointSelection = payload?.sos_checkpoint_selection === true;
+      if (
+        (payload?.sos_checkpoint_selection !== undefined && !checkpointSelection) ||
+        (checkpointSelection && compactSelectedWork)
+      ) throw new Error("Invalid SOS checkpoint selection intent.");
+      if (
+        payload?.timeseries_limit !== undefined &&
+        (requestedLimit === undefined || !Number.isSafeInteger(requestedLimit) || requestedLimit <= 0)
+      ) throw new Error("Invalid SOS timeseries selection limit.");
 
       log.info("Poll request", {
         connector_id: requestedConnectorId ?? null,
@@ -561,13 +578,14 @@ serve(async (req) => {
         requestedConnectorCode,
         requestedConnectorLabel,
       );
-      if (!connector) {
+      if (!connector || connector.connector_code !== "sos") {
         status = 404;
         responsePayload = { error: "Connector not found." };
         log.warn("Connector not found.");
       } else if (connector.poll_enabled === false) {
         status = 200;
         responsePayload = { status: "poll_disabled", connector_id: connector.id };
+        if (checkpointSelection) edgeSelectedIds = [];
         log.info("Polling disabled for connector.", { connector_id: connector.id });
       } else {
         const observsBufferFlushRows = clampPositiveInt(
@@ -702,26 +720,26 @@ serve(async (req) => {
           };
         };
 
+        const policy = localSnapshot !== undefined
+          ? parseSosPolicy(JSON.parse(localSnapshot))
+          : await loadSosPolicy();
         let series = compactSelectedWork
           ? compactSelectedWork.selectedTimeseries.slice()
-          : await loadTimeseries(connector.id);
-        if (!compactSelectedWork && requestedTimeseriesIds?.length) {
-          const requestedSet = new Set(requestedTimeseriesIds);
-          series = series.filter((row) => requestedSet.has(row.id));
-        }
-
-        if (requestedPollutants?.length) {
-          const allowedPhenomena = await loadPhenomena(connector.id, requestedPollutants);
-          if (allowedPhenomena.size === 0) {
-            status = 200;
-            responsePayload = { status: "no_matching_pollutants", connector_id: connector.id };
-            log.warn("No matching pollutants for connector.", { connector_id: connector.id });
-            shouldPoll = false;
-          } else {
-            series = series.filter((row) =>
-              row.phenomenon_id && allowedPhenomena.has(row.phenomenon_id)
-            );
-          }
+          : await loadPolicyTimeseries(
+            policy,
+            requestedTimeseriesIds ?? null,
+            requestedPollutants ? await loadPhenomena(connector.id, requestedPollutants) : null,
+            checkpointSelection ? requestedLimit ?? null : null,
+          );
+        for (const row of series) assertSosEligible(policy, row);
+        if (checkpointSelection) edgeSelectedIds = series.map((row) => row.id);
+        if (!series.length) {
+          responsePayload = {
+            status: "skipped", reason: "no_eligible_timeseries", connector_id: connector.id,
+            series_polled: 0, observations_upserted: 0,
+          };
+          log.info("No eligible SOS timeseries in the requested scope.", { connector_id: connector.id });
+          shouldPoll = false;
         }
 
         if (shouldPoll) {
@@ -759,7 +777,9 @@ serve(async (req) => {
         }
 
         if (shouldPoll) {
-          const checkpointCandidates = requestedTimeseriesIds?.length ? series.slice() : [];
+          const explicitSelection = requestedTimeseriesIds !== undefined ||
+            (checkpointSelection && requestedLimit !== undefined);
+          const checkpointCandidates = explicitSelection ? series.slice() : [];
           const successfullyPolledTimeseriesIds = new Set<number>();
           const checkpointWriteFailedTimeseriesIds = new Set<number>();
           let htmlFallbackIncomplete = false;
@@ -820,7 +840,7 @@ serve(async (req) => {
 
           let staleRecoveryApplied = false;
           let staleRecoverySelected = 0;
-          if (requestedTimeseriesIds?.length && staleLastValueCandidates.length > 0) {
+          if (explicitSelection && staleLastValueCandidates.length > 0) {
             if (typeof effectiveLimit === "number" && effectiveLimit > 0) {
               const remainingBudget = Math.max(0, effectiveLimit - series.length);
               if (remainingBudget > 0) {
@@ -865,6 +885,8 @@ serve(async (req) => {
               window_hours: pollWindow,
             });
           }
+
+          if (checkpointSelection) edgeSelectedIds = series.map((row) => row.id);
 
           const timespan = `${windowStart.toISOString()}/${now.toISOString()}`;
           if (rawRecorder) {
@@ -1791,20 +1813,25 @@ serve(async (req) => {
     }
   }
 
+  if (edgeSelectedIds !== undefined && status < 400) {
+    responsePayload.internal_selected_timeseries_ids = edgeSelectedIds;
+  }
   responsePayload.stations_attempted = attemptedStationIds.size;
   if (!Array.isArray(responsePayload.checkpoint_write_failed_timeseries_sample)) {
     responsePayload.stations_polled = successfullyPolledStationIds.size;
   }
   await flushServiceEgressMetrics();
   return json(responsePayload, status);
-});
+}, LOCAL_RUN_POLICY === undefined ? undefined : { hostname: "127.0.0.1" });
 
 async function readJson(req: Request): Promise<PollRequest | null> {
-  try {
-    return await req.json();
-  } catch {
-    return null;
+  const raw = await req.text();
+  if (!raw.trim()) return null;
+  const payload = JSON.parse(raw);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    throw new Error("Invalid SOS poll request.");
   }
+  return payload as PollRequest;
 }
 
 function json(payload: unknown, status = 200): Response {
@@ -1953,32 +1980,6 @@ function asNumber(value: unknown, fallback: number | undefined): number | undefi
     }
   }
   return fallback;
-}
-
-function parseList(value: unknown): string[] | undefined {
-  if (Array.isArray(value)) {
-    return value.map((item) => String(item).trim()).filter(Boolean);
-  }
-  if (typeof value === "string") {
-    const parts = value.split(",").map((item) => item.trim()).filter(Boolean);
-    return parts.length ? parts : undefined;
-  }
-  return undefined;
-}
-
-function parsePositiveIntList(value: unknown): number[] | undefined {
-  const tokens = parseList(value);
-  if (!tokens?.length) {
-    return undefined;
-  }
-  const parsed = tokens
-    .map((token) => Number(token))
-    .filter((candidate) => Number.isFinite(candidate) && candidate > 0)
-    .map((candidate) => Math.trunc(candidate));
-  if (!parsed.length) {
-    return undefined;
-  }
-  return Array.from(new Set(parsed));
 }
 
 function clampPositiveInt(value: number, fallback: number): number {
@@ -2640,99 +2641,56 @@ async function loadConnector(
   return null;
 }
 
-async function loadTimeseries(
-  connectorId: string,
-): Promise<SosTimeseriesRow[]> {
-  const rows: SosTimeseriesRow[] = [];
-  let offset = 0;
-  while (true) {
-    const { data, error } = await postgrestRequest<SosTimeseriesRow[]>(
-      "GET",
-      "timeseries",
-      {
-        select:
-          "id,station_id,timeseries_ref,service_ref,phenomenon_id,last_value_at,uom",
-        connector_id: `eq.${connectorId}`,
-        ended_at: "is.null",
-        limit: String(PAGE_SIZE),
-        offset: String(offset),
-      },
-    );
-    if (error) {
-      throw new Error(`Failed to load timeseries: ${error.message}`);
-    }
-    if (!data || data.length === 0) {
-      break;
-    }
-    rows.push(...data.map((row) => ({
-      id: Number(row.id),
-      station_id: Number(row.station_id),
-      timeseries_ref: row.timeseries_ref ? String(row.timeseries_ref) : null,
-      service_ref: row.service_ref ? String(row.service_ref) : null,
-      phenomenon_id: row.phenomenon_id ? String(row.phenomenon_id) : null,
-      last_value_at: row.last_value_at ? String(row.last_value_at) : null,
-      uom: row.uom ? String(row.uom) : null,
-    })));
-    if (data.length < PAGE_SIZE) {
-      break;
-    }
-    offset += PAGE_SIZE;
-  }
-  return rows;
+async function loadSosPolicy(): Promise<SosPolicySnapshot> {
+  const { data, error } = await publicRpcRequest<unknown>(SOS_POLICY_RPC);
+  if (error) throw new Error("Failed to read the SOS observed-property policy.");
+  return parseSosPolicy(data);
 }
 
-async function loadPhenomena(connectorId: string, filters: string[]): Promise<Set<string>> {
-  const needle = new Set(filters.map((value) => value.toLowerCase()));
-  const canonicalNeedle = new Set(
-    filters
-      .map((value) => value.toLowerCase().replace(/[^a-z0-9]+/g, ""))
-      .filter(Boolean),
-  );
-  const { data, error } = await postgrestRequest<
-    Array<{
-      id: string;
-      label: string | null;
-      notation: string | null;
-      source_label: string | null;
-      observed_property?: { code?: string | null; display_name?: string | null } | null;
-    }>
-  >("GET", "phenomena", {
-    select: "id,label,notation,source_label,observed_property:observed_properties(code,display_name)",
+async function loadPolicyTimeseries(
+  policy: SosPolicySnapshot,
+  ids: number[] | null,
+  phenomenonIds: number[] | null,
+  checkpointLimit: number | null,
+): Promise<SosTimeseriesRow[]> {
+  const { data, error } = await publicRpcRequest<unknown>(SOS_POLICY_SERIES_RPC, {
+    p_policy: policy,
+    p_timeseries_ids: ids,
+    p_phenomenon_ids: phenomenonIds,
+    p_checkpoint_limit: checkpointLimit,
+  });
+  if (error) throw new Error(`SOS policy work selection failed: ${boundMessage(error.message)}`);
+  const selected = readSosEligibleSeries(data, policy);
+  const allowedIds = ids === null ? null : new Set(ids);
+  const allowedPhenomena = phenomenonIds === null ? null : new Set(phenomenonIds);
+  if (
+    (checkpointLimit !== null && selected.length > checkpointLimit) ||
+    selected.some((row) =>
+      (allowedIds !== null && !allowedIds.has(Number(row.id))) ||
+      (allowedPhenomena !== null && !allowedPhenomena.has(Number(row.phenomenon_id)))
+    )
+  ) throw new Error("SOS work response exceeded the requested scope.");
+  return selected.map((row) => ({
+    id: Number(row.id),
+    station_id: Number(row.station_id),
+    timeseries_ref: asString(row.timeseries_ref) ?? null,
+    service_ref: asString(row.service_ref) ?? null,
+    phenomenon_id: row.phenomenon_id == null ? null : String(row.phenomenon_id),
+    last_value_at: asString(row.last_value_at) ?? null,
+    uom: asString(row.uom) ?? null,
+    observed_property_id: Number(row.observed_property_id),
+    observed_property_code: String(row.observed_property_code),
+  }));
+}
+
+async function loadPhenomena(connectorId: string, filters: string[]): Promise<number[]> {
+  if (!filters.length) return [];
+  const { data, error } = await postgrestRequest<unknown>("GET", "phenomena", {
+    select: SOS_PHENOMENON_FILTER_PROJECTION,
     connector_id: `eq.${connectorId}`,
   });
-  if (error) {
-    throw new Error(`Failed to load phenomena: ${error.message}`);
-  }
-  const matches = new Set<string>();
-  for (const row of data || []) {
-    const id = row.id ? String(row.id) : "";
-    const label = row.label ? String(row.label) : "";
-    const notation = row.notation ? String(row.notation) : "";
-    const sourceLabel = row.source_label ? String(row.source_label) : "";
-    const observedPropertyCode = row.observed_property?.code
-      ? String(row.observed_property.code)
-      : "";
-    const observedPropertyDisplay = row.observed_property?.display_name
-      ? String(row.observed_property.display_name)
-      : "";
-    const observedPropertyCanonical = observedPropertyCode
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "");
-    if (
-      (id && needle.has(id.toLowerCase())) ||
-      (label && needle.has(label.toLowerCase())) ||
-      (notation && needle.has(notation.toLowerCase())) ||
-      (sourceLabel && needle.has(sourceLabel.toLowerCase())) ||
-      (observedPropertyDisplay && needle.has(observedPropertyDisplay.toLowerCase())) ||
-      (observedPropertyCode && needle.has(observedPropertyCode.toLowerCase())) ||
-      (observedPropertyCanonical && canonicalNeedle.has(observedPropertyCanonical))
-    ) {
-      if (id) {
-        matches.add(id);
-      }
-    }
-  }
-  return matches;
+  if (error) throw new Error("Failed to load SOS request filter phenomena.");
+  return matchSosRequestedPhenomena(data, filters);
 }
 
 function _extractList(payload: unknown, keys: string[]): Array<Record<string, unknown>> {

@@ -1,3 +1,10 @@
+import {
+  assertSosEligible,
+  readSosCountedRows,
+  type SosPolicySnapshot,
+  sosRecord,
+} from "./poll_policy.ts";
+
 export type SosSelectedStationRow = {
   id: number;
   station_ref: string;
@@ -14,6 +21,8 @@ export type SosSelectedTimeseriesMetadata = {
   timeseries_ref: string | null;
   service_ref: string | null;
   phenomenon_id: string | null;
+  observed_property_id?: number;
+  observed_property_code?: string;
   last_value_at: string | null;
   uom: string | null;
 };
@@ -100,6 +109,7 @@ export function normalizeSosSelectedWorkRpcResponse(
         row.phenomenon_id,
         "phenomenon_id",
       ),
+      ...readCanonicalProperty(row),
       last_value_at: nullableString(row.last_value_at, "last_value_at"),
       uom: nullableString(row.uom, "uom"),
     };
@@ -177,6 +187,76 @@ export function normalizeSosSelectedWorkRpcResponse(
   };
 }
 
+function readCanonicalProperty(row: Record<string, unknown>) {
+  if (
+    row.observed_property_id === undefined &&
+    row.observed_property_code === undefined
+  ) return {};
+  return {
+    observed_property_id: positiveInteger(
+      row.observed_property_id,
+      "observed_property_id",
+    ),
+    observed_property_code: nonEmptyString(
+      row.observed_property_code,
+      "observed_property_code",
+    ),
+  };
+}
+
+export function normalizeSosPolicySelectedWork(
+  value: unknown,
+  policy: SosPolicySnapshot,
+): SosSelectedWorkPlan & {
+  latestByStation: Map<number, string>;
+  eligibleSeriesCount: number;
+} {
+  const envelope = sosRecord(value, "SOS selected-work envelope");
+  const rows = readSosCountedRows(envelope);
+  const work = normalizeSosSelectedWorkRpcResponse(rows);
+  const eligibleCount = envelope.eligible_series_count;
+  if (
+    envelope.station_count !== work.stationRows.length ||
+    envelope.series_count !== work.timeseriesRows.length ||
+    envelope.bridge_count !== work.bridgeRows.length ||
+    typeof eligibleCount !== "number" || !Number.isSafeInteger(eligibleCount) ||
+    eligibleCount < work.timeseriesRows.length
+  ) throw new Error("SOS selected-work counts do not match returned rows.");
+  for (const series of work.selectedTimeseries) {
+    assertSosEligible(policy, series);
+  }
+
+  const latest = new Map<number, string | null>();
+  for (const row of rows) {
+    if (row.timeseries_id === null) {
+      requireNullFields(
+        row,
+        ["observed_property_id", "observed_property_code"],
+        "station-only work",
+      );
+    }
+    const stationId = positiveInteger(row.station_id, "station_id");
+    const observedAt = nullableString(
+      row.station_latest_observed_at,
+      "station_latest_observed_at",
+    );
+    if (observedAt !== null && !Number.isFinite(Date.parse(observedAt))) {
+      throw new Error("Invalid SOS station freshness timestamp.");
+    }
+    if (latest.has(stationId) && latest.get(stationId) !== observedAt) {
+      throw new Error("Conflicting SOS selected-work station freshness.");
+    }
+    latest.set(stationId, observedAt);
+  }
+  return {
+    ...work,
+    eligibleSeriesCount: eligibleCount,
+    latestByStation: new Map(
+      [...latest].filter((item): item is [number, string] => item[1] !== null),
+    ),
+  };
+}
+
 export function readSosCompactChildPayload(
   payload: Record<string, unknown>,
   requestedTimeseriesIds: number[] | undefined,
@@ -231,6 +311,7 @@ export function readSosCompactChildPayload(
           row.phenomenon_id,
           "selected_timeseries.phenomenon_id",
         ),
+        ...readCanonicalProperty(row),
         last_value_at: nullableString(
           row.last_value_at,
           "selected_timeseries.last_value_at",

@@ -6,9 +6,14 @@ import {
 } from "../../supabase/functions/ingest_sos/uk_aq_html_fallback.ts";
 import {
   parseUkAirHtmlChart,
-  UK_AIR_HTML_BRIDGE_POLLUTANT_CODES,
 } from "../../supabase/functions/ingest_sos/uk_aq_html_parser.ts";
 import { boundMessage } from "../../supabase/functions/ingest_sos/failure.ts";
+import {
+  readSosEligibleSeries,
+  sosRecord,
+  type SosPolicyScope,
+  type SosPolicySnapshot,
+} from "../../supabase/functions/ingest_sos/poll_policy.ts";
 
 const HOUR = 3_600_000;
 // A native response holds only the requested timeseries_ref, so its points are
@@ -63,6 +68,7 @@ type RecoveryTimeseries = {
   last_value_at: string | null;
   first_value_at: string | null;
   timeseries_ref: string | null;
+  observed_property_code: string;
 };
 export type RecoveryPoint = {
   observed_at: string;
@@ -72,6 +78,7 @@ export type RecoveryPoint = {
 };
 export type SosRecoveryDependencies = {
   read: (table: string, query: Query) => Promise<Record<string, unknown>[]>;
+  scan: (cursor: number, pendingIds: number[]) => Promise<unknown>;
   mappings: (fromDay: string, toDay: string) => Promise<UkAirHtmlBridgeRow[]>;
   // The existing compact writer and Observs/outbox path, after a database recheck.
   write: (
@@ -86,6 +93,8 @@ export async function recoverSosRecentGaps(
   deps: SosRecoveryDependencies,
   primaryAvailable: boolean,
   sosBaseUrl: string,
+  policy: SosPolicySnapshot,
+  scope: SosPolicyScope,
 ): Promise<Record<string, unknown>> {
   const now = Date.now();
   const requestedFrom = Math.ceil((now - config.windowHours * HOUR) / HOUR) *
@@ -131,6 +140,12 @@ export async function recoverSosRecentGaps(
     return { ...summary, recovery_status: "runtime_budget_exceeded" };
   }
   let state: SosRecoveryState | undefined;
+  const activePendingIds = new Set<number>();
+  const activeOutstanding = () =>
+    Object.entries(state?.pending ?? {}).reduce(
+      (total, [id, entry]) => total + (activePendingIds.has(Number(id)) ? entry.count : 0),
+      0,
+    );
   let recovered = 0;
   let missing = 0;
   let requests = 0;
@@ -146,24 +161,36 @@ export async function recoverSosRecentGaps(
       limit: "1",
     });
     state = decodeState(runs[0]?.recovery_state, now);
-    let rows = await deps.read("timeseries", {
-      connector_id: `eq.${connectorId}`,
-      ended_at: "is.null",
-      id: `gt.${state.cursor}`,
-      select: "id,station_id,uom,last_value_at,first_value_at,timeseries_ref",
-      order: "id.asc",
-      limit: String(config.scanLimit),
-    });
-    if (!rows.length && state.cursor !== 0) {
-      state.cursor = 0;
-      rows = await deps.read("timeseries", {
-        connector_id: `eq.${connectorId}`,
-        ended_at: "is.null",
-        select: "id,station_id,uom,last_value_at,first_value_at,timeseries_ref",
-        order: "id.asc",
-        limit: String(config.scanLimit),
-      });
+    const pendingIds = Object.keys(state.pending).map(Number);
+    const pendingSet = new Set(pendingIds);
+    const scan = sosRecord(await deps.scan(state.cursor, pendingIds), "SOS recovery scan");
+    const rows = readSosEligibleSeries(scan, policy);
+    if (
+      typeof scan.wrapped !== "boolean" || (scan.wrapped && state.cursor === 0) ||
+      !Array.isArray(scan.eligible_pending_ids) || rows.length > config.scanLimit
+    ) throw new Error("Invalid SOS recovery scan bounds.");
+    const suppliedIds = scope.p_timeseries_ids === null ? null : new Set(scope.p_timeseries_ids);
+    const suppliedPhenomena = scope.p_phenomenon_ids === null ? null : new Set(scope.p_phenomenon_ids);
+    let previousId = scan.wrapped ? 0 : state.cursor;
+    for (const row of rows) {
+      const id = Number(row.id);
+      if (
+        id <= previousId ||
+        (suppliedIds !== null && !suppliedIds.has(id)) ||
+        (suppliedPhenomena !== null && !suppliedPhenomena.has(Number(row.phenomenon_id)))
+      ) throw new Error("SOS recovery scan exceeded the ordered scope.");
+      previousId = id;
+      activePendingIds.add(id);
     }
+    const returnedPending = new Set<number>();
+    for (const id of scan.eligible_pending_ids) {
+      if (typeof id !== "number" || !pendingSet.has(id) || returnedPending.has(id)) {
+        throw new Error("Invalid SOS recovery pending eligibility.");
+      }
+      returnedPending.add(id);
+    }
+    for (const id of returnedPending) activePendingIds.add(id);
+    if (scan.wrapped) state.cursor = 0;
     const scanned = rows.map((row) => {
       if (!row || !Number.isSafeInteger(row.id) || Number(row.id) <= 0) {
         throw new Error("Invalid SOS recovery timeseries identity.");
@@ -185,13 +212,10 @@ export async function recoverSosRecentGaps(
       return {
         ...summary,
         recovery_station_identity_excluded: scanned.length,
-        recovery_status: Object.keys(state.pending).length
+        recovery_status: activeOutstanding()
           ? "unresolved"
           : "batch_complete",
-        recovery_unresolved_known: Object.values(state.pending).reduce(
-          (n, item) => n + item.count,
-          0,
-        ),
+        recovery_unresolved_known: activeOutstanding(),
         sos_recovery_state: state,
       };
     }
@@ -511,7 +535,7 @@ export async function recoverSosRecentGaps(
     }
     summary.recovery_status = stopped
       ? (canStart() ? "request_limit" : "runtime_budget_exceeded")
-      : Object.keys(state.pending).length > 0
+      : activeOutstanding() > 0
       ? "unresolved"
       : Number(summary.recovery_cadence_unconfirmed) > 0
       ? "cadence_unconfirmed"
@@ -526,10 +550,7 @@ export async function recoverSosRecentGaps(
   summary.recovery_requests = requests;
   if (state) {
     summary.sos_recovery_state = state;
-    summary.recovery_unresolved_known = Object.values(state.pending).reduce(
-      (total, entry) => total + entry.count,
-      0,
-    );
+    summary.recovery_unresolved_known = activeOutstanding();
   }
   return summary;
 }

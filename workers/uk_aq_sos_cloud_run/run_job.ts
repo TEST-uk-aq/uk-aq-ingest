@@ -35,11 +35,22 @@ import {
 import { boundMessage } from "../../supabase/functions/ingest_sos/failure.ts";
 import { UK_AIR_HTML_BRIDGE_POLLUTANT_CODES } from "../../supabase/functions/ingest_sos/uk_aq_html_parser.ts";
 import {
-  normalizeSosSelectedWorkRpcResponse,
+  normalizeSosPolicySelectedWork,
   type SosSelectedStationRow,
   type SosSelectedTimeseriesDispatchRow,
-  type SosSelectedWorkPlan,
 } from "../../supabase/functions/ingest_sos/selected_work.ts";
+import {
+  matchSosRequestedPhenomena,
+  parseSosPolicy,
+  parseSosPollutantScope,
+  parseSosScopeIds,
+  SOS_LOCAL_RUN_POLICY,
+  SOS_PHENOMENON_FILTER_PROJECTION,
+  SOS_POLICY_RECOVERY_RPC,
+  SOS_POLICY_RPC,
+  type SosPolicyScope,
+  type SosPolicySnapshot,
+} from "../../supabase/functions/ingest_sos/poll_policy.ts";
 import {
   type PostgrestResponse,
   requestWithTransientJwtFutureRetry,
@@ -434,7 +445,7 @@ async function postgrestRequest(
       sourceUrl: SUPABASE_URL,
       responseBytes: utf8ByteLength(text),
       measurementMethod: "body_utf8",
-      queryName: path === "rpc/uk_aq_rpc_sos_selected_work_v1"
+      queryName: path === "rpc/uk_aq_rpc_sos_selected_work_v2"
         ? "load_selected_work"
         : options.deadlineMs !== undefined
         ? "recovery_request"
@@ -470,15 +481,47 @@ async function postgrestRequest(
   });
 }
 
+async function loadRunPolicy(connectorId: number): Promise<{
+  policy: SosPolicySnapshot;
+  scope: SosPolicyScope;
+}> {
+  const response = await postgrestRequest("POST", `rpc/${SOS_POLICY_RPC}`, {
+    body: {},
+    schema: UK_AQ_PUBLIC_SCHEMA,
+  });
+  if (!response.ok) throw new Error(`SOS policy snapshot read failed (${response.status}).`);
+  const policy = parseSosPolicy(response.data);
+  const p_timeseries_ids = parseSosScopeIds(REQUEST_PAYLOAD_OVERRIDES.timeseries_ids);
+  const filters = parseSosPollutantScope(REQUEST_PAYLOAD_OVERRIDES.pollutants);
+  let p_phenomenon_ids: number[] | null = null;
+  if (filters !== null) {
+    if (!filters.length) {
+      p_phenomenon_ids = [];
+    } else {
+      const phenomena = await postgrestRequest("GET", "phenomena", {
+        query: {
+          connector_id: `eq.${connectorId}`,
+          select: SOS_PHENOMENON_FILTER_PROJECTION,
+        },
+      });
+      if (!phenomena.ok) throw new Error("SOS request filter phenomenon read failed.");
+      p_phenomenon_ids = matchSosRequestedPhenomena(phenomena.data, filters);
+    }
+  }
+  return { policy, scope: { p_timeseries_ids, p_phenomenon_ids } };
+}
+
 async function loadSelectedWork(params: {
   batchLimit: number;
   staleLimit: number;
   timeseriesLimit: number;
   dayUtc: string;
-}): Promise<SosSelectedWorkPlan> {
+  policy: SosPolicySnapshot;
+  scope: SosPolicyScope;
+}) {
   const response = await postgrestRequest(
     "POST",
-    "rpc/uk_aq_rpc_sos_selected_work_v1",
+    "rpc/uk_aq_rpc_sos_selected_work_v2",
     {
       body: {
         p_batch_limit: Math.max(1, Math.trunc(params.batchLimit)),
@@ -486,6 +529,8 @@ async function loadSelectedWork(params: {
         p_timeseries_limit: Math.max(1, Math.trunc(params.timeseriesLimit)),
         p_day_utc: params.dayUtc,
         p_pollutant_codes: [...UK_AIR_HTML_BRIDGE_POLLUTANT_CODES],
+        p_policy: params.policy,
+        ...params.scope,
       },
       schema: UK_AQ_PUBLIC_SCHEMA,
       transientJwtFutureRetry: {
@@ -498,7 +543,18 @@ async function loadSelectedWork(params: {
       `Failed to load SOS selected work (${response.status}): ${response.text}`,
     );
   }
-  return normalizeSosSelectedWorkRpcResponse(response.data);
+  const work = normalizeSosPolicySelectedWork(response.data, params.policy);
+  const ids = params.scope.p_timeseries_ids;
+  const phenomena = params.scope.p_phenomenon_ids;
+  if (
+    work.stationRows.length > params.batchLimit ||
+    work.selectedTimeseries.length > params.timeseriesLimit ||
+    work.selectedTimeseries.some((row) =>
+      (ids !== null && !ids.includes(row.id)) ||
+      (phenomena !== null && !phenomena.includes(Number(row.phenomenon_id)))
+    )
+  ) throw new Error("SOS selected work exceeded the requested cap or scope.");
+  return work;
 }
 
 async function loadSuccessfullyPolledTimeseriesIds(
@@ -573,56 +629,6 @@ async function fetchMaxTimeseriesLastValueAt(
   }
   const rows = Array.isArray(response.data) ? response.data : [];
   return toStringOrNull(toObject(rows[0])?.last_value_at);
-}
-
-async function loadStationLatestObserved(
-  connectorId: number,
-  stationIds: number[],
-): Promise<Map<number, string>> {
-  const latestByStation = new Map<number, string>();
-  if (!stationIds.length) {
-    return latestByStation;
-  }
-
-  let offset = 0;
-  const limit = 1000;
-  while (true) {
-    const response = await postgrestRequest("GET", "timeseries", {
-      query: {
-        select: "station_id,last_value_at",
-        connector_id: `eq.${connectorId}`,
-        station_id: postgrestIn(stationIds),
-        ended_at: "is.null",
-        last_value_at: "not.is.null",
-        limit: String(limit),
-        offset: String(offset),
-      },
-    });
-    if (!response.ok) {
-      throw new Error(
-        `Failed to load SOS station latest observed (${response.status}): ${response.text}`,
-      );
-    }
-    const rows = Array.isArray(response.data) ? response.data : [];
-    for (const row of rows) {
-      const obj = toObject(row);
-      const stationId = toIntegerOrNull(obj?.station_id);
-      const observedAt = toStringOrNull(obj?.last_value_at);
-      if (stationId === null || !observedAt) {
-        continue;
-      }
-      const current = latestByStation.get(stationId);
-      if (!current || Date.parse(observedAt) > Date.parse(current)) {
-        latestByStation.set(stationId, observedAt);
-      }
-    }
-    if (rows.length < limit) {
-      break;
-    }
-    offset += limit;
-  }
-
-  return latestByStation;
 }
 
 async function loadSuccessfulTimeseriesLatestObservedByStation(
@@ -873,6 +879,9 @@ async function upsertStationCheckpoints(
 
 async function buildIngestPayload(
   connector: ConnectorConfig | null,
+  connectorId: number,
+  policy: SosPolicySnapshot,
+  scope: SosPolicyScope,
 ): Promise<{
   payload: Record<string, unknown>;
   windowHours: number;
@@ -882,6 +891,8 @@ async function buildIngestPayload(
   stationRows: StationRow[];
   timeseriesRows: SelectedTimeseriesRow[];
   timeseriesIds: string[];
+  latestByStation: Map<number, string>;
+  eligibleSeriesCount: number;
 }> {
   const payload: Record<string, unknown> = {
     ...REQUEST_PAYLOAD_OVERRIDES,
@@ -901,12 +912,20 @@ async function buildIngestPayload(
     staleLimit,
     timeseriesLimit,
     dayUtc: bridgeDayUtc,
+    policy,
+    scope,
   });
   const stationRows = selectedWork.stationRows;
   const timeseriesRows = selectedWork.timeseriesRows;
   const timeseriesIds = timeseriesRows.map((row) => String(row.id));
 
+  if (connectorCode !== "sos" ||
+      (payload.connector_id != null && Number(payload.connector_id) !== connectorId)) {
+    throw new Error("SOS Cloud Run payload cannot select a different connector.");
+  }
   payload.connector_code = connectorCode;
+  delete payload.pollutants;
+  delete payload.sos_checkpoint_selection;
   payload.window_hours = windowHours;
   payload.timeseries_limit = timeseriesLimit;
   payload.timeseries_ids = timeseriesIds;
@@ -923,6 +942,8 @@ async function buildIngestPayload(
     stationRows,
     timeseriesRows,
     timeseriesIds,
+    latestByStation: selectedWork.latestByStation,
+    eligibleSeriesCount: selectedWork.eligibleSeriesCount,
   };
 }
 
@@ -1351,6 +1372,8 @@ async function appendRecentRecovery(
   connectorId: number,
   runStartedAtIso: string,
   response: IngestResponse,
+  policy: SosPolicySnapshot,
+  scope: SosPolicyScope,
 ): Promise<void> {
   const payload = toObject(response.body);
   if (!payload) return;
@@ -1367,7 +1390,9 @@ async function appendRecentRecovery(
     if (!result.ok) {
       const detail = toObject(result.data);
       throw Object.assign(
-        new Error(`SOS recovery RPC ${fn} failed (${result.status}).`),
+        new Error(
+          `SOS recovery RPC ${fn} failed (${result.status}): ${boundMessage(detail?.message, 180)}`,
+        ),
         {
           code: detail?.code,
           status: result.status,
@@ -1396,6 +1421,13 @@ async function appendRecentRecovery(
     deadline,
     {
       read,
+      scan: (cursor, pendingIds) => rpc(SOS_POLICY_RECOVERY_RPC, {
+        p_policy: policy,
+        ...scope,
+        p_cursor: cursor,
+        p_limit: RECOVERY_CONFIG.scanLimit,
+        p_pending_ids: pendingIds,
+      }),
       mappings: async (fromDay, toDay) => {
         const rows = await rpc("uk_aq_rpc_sos_uk_air_flat_file_mappings", {
           p_from_day: fromDay,
@@ -1514,6 +1546,8 @@ async function appendRecentRecovery(
     },
     payload.primary_sos_available === true,
     recoverySosBaseUrl,
+    policy,
+    scope,
   );
   Object.assign(payload, recovery);
   payload.observations_upserted =
@@ -1542,6 +1576,9 @@ async function recordSkippedRun(
   runStartedAtIso: string,
   runMessage: string,
   stationsSelected: number,
+  policy: SosPolicySnapshot,
+  scope: SosPolicyScope,
+  hasEligibleWork = true,
 ): Promise<SosCloudRunChildResult> {
   let runStatus = "skipped";
   const ingestResponse: IngestResponse = {
@@ -1559,12 +1596,15 @@ async function recordSkippedRun(
     },
     raw: "",
   };
-  await appendRecentRecovery(connectorId, runStartedAtIso, ingestResponse);
+  if (hasEligibleWork) {
+    await appendRecentRecovery(connectorId, runStartedAtIso, ingestResponse, policy, scope);
+  }
+  const ranRecovery = hasEligibleWork && RECOVERY_CONFIG.enabled;
   const runEndedAtIso = new Date().toISOString();
   const body = toObject(ingestResponse.body)!;
-  body.status = RECOVERY_CONFIG.enabled ? "ok" : "skipped";
-  if (!RECOVERY_CONFIG.enabled) body.reason = runMessage;
-  if (RECOVERY_CONFIG.enabled) {
+  body.status = ranRecovery ? "ok" : "skipped";
+  if (!ranRecovery) body.reason = runMessage;
+  if (ranRecovery) {
     runStatus = body.partial === true ? "partial" : "succeeded";
     const outstandingMessage = withOutstandingRecovery(runMessage, body);
     runMessage = outstandingMessage === runMessage
@@ -1649,21 +1689,32 @@ async function main(): Promise<void> {
 
   try {
     enterStage("payload_build");
-    const payloadPlan = await buildIngestPayload(connector);
+    const { policy, scope } = await loadRunPolicy(connectorId);
+    const payloadPlan = await buildIngestPayload(connector, connectorId, policy, scope);
+    logSummary("policy_work_selected", {
+      properties: policy.length,
+      polling_disabled_properties: policy.filter((row) => !row.poll_enabled).length,
+      eligible_series_selected: payloadPlan.timeseriesIds.length,
+    });
 
     if (!payloadPlan.stationRows.length) {
-      markSkipped("no_station_refs");
+      const hasEligibleWork = payloadPlan.eligibleSeriesCount > 0;
+      const reason = hasEligibleWork ? "no_station_refs" : "no_eligible_timeseries";
+      markSkipped(reason);
       enterStage("post_ingest");
       const skippedResult = await recordSkippedRun(
         connectorId,
         runStartedAtIso,
-        "no_station_refs",
+        reason,
         0,
+        policy,
+        scope,
+        hasEligibleWork,
       );
       timingRunStatus = String(skippedResult.payload.run_status);
       await writeChildResult(skippedResult);
       logSummary("skipped", {
-        reason: "no_station_refs",
+        reason,
         connector_id: connectorId,
         station_batch_limit: payloadPlan.stationBatchLimit,
         stale_limit: payloadPlan.staleLimit,
@@ -1679,6 +1730,8 @@ async function main(): Promise<void> {
         runStartedAtIso,
         "no_timeseries_ids",
         payloadPlan.stationRows.length,
+        policy,
+        scope,
       );
       timingRunStatus = String(skippedResult.payload.run_status);
       await writeChildResult(skippedResult);
@@ -1701,16 +1754,6 @@ async function main(): Promise<void> {
       timeseries_selected: payloadPlan.timeseriesIds.length,
     });
 
-    const selectedStationIds = [
-      ...new Set(
-        payloadPlan.timeseriesRows.map((row) => row.station_id),
-      ),
-    ].sort((a, b) => a - b);
-    const preRunLatestByStation = await loadStationLatestObserved(
-      connectorId,
-      selectedStationIds,
-    );
-
     enterStage("server_wait");
     server = new Deno.Command("deno", {
       args: [
@@ -1724,6 +1767,7 @@ async function main(): Promise<void> {
       env: {
         ...Deno.env.toObject(),
         SB_UK_AQ_CRON_SECRET: CRON_SECRET,
+        [SOS_LOCAL_RUN_POLICY]: JSON.stringify(policy),
         SOS_DROPBOX_UPLOAD_SOURCE: "cloud_run",
         SOS_MAX_RUNTIME_SECONDS: String(MAX_RUNTIME_SECONDS),
       },
@@ -1736,7 +1780,7 @@ async function main(): Promise<void> {
     ingestResponse = await runIngestOnce(payloadPlan.payload);
     enterStage("post_ingest");
     if (isCompletedSosChildResponse(ingestResponse)) {
-      await appendRecentRecovery(connectorId, runStartedAtIso, ingestResponse);
+      await appendRecentRecovery(connectorId, runStartedAtIso, ingestResponse, policy, scope);
     }
 
     const { runStatus, runMessage, payload } = deriveRunSummary(ingestResponse);
@@ -1786,7 +1830,7 @@ async function main(): Promise<void> {
       );
       const checkpointRows = buildStationCheckpointRows(
         successfullyPolledStationRows,
-        preRunLatestByStation,
+        payloadPlan.latestByStation,
         postRunLatestByStation,
         checkpointByStation,
         checkpointNow,

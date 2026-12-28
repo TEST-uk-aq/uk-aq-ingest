@@ -1064,6 +1064,72 @@ class SupabaseWriter:
         except (TypeError, ValueError):
             return None
 
+    def load_recent_polling_scope(self, timeseries_ids: Sequence[int]) -> Dict[int, str]:
+        """Resolve ordinary refresh work from the same IngestDB policy as SOS polling."""
+        try:
+            policy = self.public.rpc("uk_aq_rpc_observed_property_policy_v1", {}).execute().data
+        except Exception:
+            raise RuntimeError("SOS recent refresh could not read the observed-property policy") from None
+        if not isinstance(policy, list) or not policy:
+            raise RuntimeError("SOS recent refresh policy must be a non-empty snapshot")
+
+        snapshot = {}
+        codes = set()
+        for row in policy:
+            if not isinstance(row, dict):
+                raise RuntimeError("Malformed SOS recent refresh policy")
+            property_id = row.get("id")
+            code = row.get("code")
+            if (
+                type(property_id) is not int or not 0 < property_id <= 2**53 - 1
+                or property_id in snapshot or not isinstance(code, str) or not code.strip()
+                or code in codes or type(row.get("poll_enabled")) is not bool
+                or type(row.get("public_display_enabled")) is not bool
+            ):
+                raise RuntimeError("Malformed or duplicate SOS recent refresh policy")
+            snapshot[property_id] = row
+            codes.add(code)
+
+        requested = set(timeseries_ids)
+        if any(type(row_id) is not int or not 0 < row_id <= 2**31 - 1 for row_id in requested):
+            raise RuntimeError("Invalid internal timeseries ID in SOS recent refresh scope")
+        try:
+            selected = self.public.rpc("uk_aq_rpc_sos_policy_series_v1", {
+                "p_policy": policy,
+                "p_timeseries_ids": sorted(requested),
+                "p_phenomenon_ids": None,
+                "p_checkpoint_limit": None,
+            }).execute().data
+        except Exception as exc:
+            message = getattr(exc, "message", "")
+            if isinstance(message, str) and (
+                message == "SOS policy snapshot does not match the authoritative catalogue"
+                or re.fullmatch(r"Missing or conflicting canonical property for SOS timeseries [0-9]+", message)
+            ):
+                raise RuntimeError(message) from None
+            raise RuntimeError("SOS recent refresh policy selection failed") from None
+        rows = selected.get("rows") if isinstance(selected, dict) else None
+        if not isinstance(rows, list) or type(selected.get("count")) is not int or selected["count"] != len(rows):
+            raise RuntimeError("Incomplete SOS recent refresh policy selection")
+
+        eligible = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise RuntimeError("Malformed SOS recent refresh work")
+            row_id = row.get("id")
+            property_id = row.get("observed_property_id")
+            policy_row = snapshot.get(property_id) if type(property_id) is int else None
+            source_ref = row.get("timeseries_ref")
+            if (
+                type(row_id) is not int or row_id not in requested or row_id in eligible
+                or not policy_row or policy_row["poll_enabled"] is not True
+                or row.get("observed_property_code") != policy_row["code"]
+                or not isinstance(source_ref, str) or not source_ref
+            ):
+                raise RuntimeError("SOS recent refresh work has an invalid scope or canonical identity")
+            eligible[row_id] = source_ref
+        return eligible
+
     def get_connector_settings(
         self, connector_id: int, *, strict: bool = False
     ) -> Dict[str, Optional[object]]:
@@ -2295,6 +2361,11 @@ class UkAirIngestor:
             return 0
         timespan = f"{window_start.isoformat()}/{window_end.isoformat()}"
         eligible = [ts for ts in series if ts.get("id") is not None and ts.get("_db_id") is not None]
+        allowed_refs = self.writer.load_recent_polling_scope([ts["_db_id"] for ts in eligible])
+        eligible = [ts for ts in eligible if ts["_db_id"] in allowed_refs]
+        if any(str(ts["id"]) != allowed_refs[ts["_db_id"]] for ts in eligible):
+            raise RuntimeError("SOS recent refresh source identity differs from IngestDB")
+        LOG.info("SOS recent refresh policy selected %s eligible timeseries.", len(eligible))
         total = len(eligible)
         _progress_start(f"Refresh recent ({hours}h)", total)
         for idx, ts in enumerate(eligible, start=1):

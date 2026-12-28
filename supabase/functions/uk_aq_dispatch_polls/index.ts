@@ -510,7 +510,8 @@ async function resolveLastObservedAt(
   if (!connectorId) {
     return null;
   }
-  if (scope.timeseriesIds && scope.timeseriesIds.length) {
+  if (scope.timeseriesIds) {
+    if (!scope.timeseriesIds.length) return null;
     return await fetchMaxTimeseriesLastValueAt({
       id: postgrestIn(scope.timeseriesIds),
     });
@@ -1293,24 +1294,6 @@ async function loadStationRefs(
   return data.map((ref) => String(ref).trim()).filter(Boolean);
 }
 
-async function loadSosTimeseriesIds(
-  limit: number,
-): Promise<string[]> {
-  const { data, error } = await postgrestRpcRequest<string[] | null>(
-    "sos_select_timeseries_ids",
-    { batch_limit: limit },
-  );
-  if (error) {
-    throw new Error(
-      `Failed to load sos timeseries ids: ${error.message}`,
-    );
-  }
-  if (!data || !Array.isArray(data)) {
-    return [];
-  }
-  return data.map((value) => String(value));
-}
-
 async function callEdgeFunction(
   path: string,
   payload: Record<string, unknown>,
@@ -1895,26 +1878,26 @@ serve(async (req) => {
       if (connectorCode === "sos") {
         const windowHours = getWindowHours(connector, connectorCode);
         const timeseriesLimit = getTimeseriesLimit(connector);
-        let timeseriesIds: string[] = [];
-        if (timeseriesLimit) {
-          timeseriesIds = await loadSosTimeseriesIds(timeseriesLimit);
-        }
-        runScope.timeseriesIds = timeseriesIds;
         const payload: Record<string, unknown> = {
           connector_code: connectorCode,
           window_hours: windowHours,
+          sos_checkpoint_selection: true,
         };
-        if (timeseriesLimit) {
-          payload.timeseries_limit = timeseriesLimit;
+        if (timeseriesLimit) payload.timeseries_limit = timeseriesLimit;
+        const resp = await callEdgeFunction("ingest_sos", payload, dispatchStartedAtMs);
+        const edgeBody = asPayloadObject(resp.body);
+        if (resp.ok) {
+          const ids = edgeBody?.internal_selected_timeseries_ids;
+          if (
+            !Array.isArray(ids) ||
+            (timeseriesLimit !== null && ids.length > timeseriesLimit) ||
+            new Set(ids).size !== ids.length ||
+            ids.some((id) => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)
+          ) throw new Error("SOS Edge response did not confirm its internal selection.");
+          runScope.timeseriesIds = ids.map(String);
         }
-        if (timeseriesIds.length) {
-          payload.timeseries_ids = timeseriesIds;
-        }
-        const resp = await callEdgeFunction(
-          "ingest_sos",
-          payload,
-          dispatchStartedAtMs,
-        );
+        // The selected IDs belong only to the internal dispatcher/handler exchange.
+        if (edgeBody) delete edgeBody.internal_selected_timeseries_ids;
         lastResponse = { status: resp.status, body: resp.body };
         if (!resp.ok) {
           runStatus = "failed";
@@ -1929,15 +1912,18 @@ serve(async (req) => {
               response_body: resp.body,
             },
           });
+        } else if (edgeBody?.status === "skipped" || edgeBody?.status === "poll_disabled") {
+          runStatus = "skipped";
+          runMessage = edgeBody.status === "poll_disabled" ? "poll_disabled" : "no_eligible_timeseries";
         } else {
           runStatus = "succeeded";
           runMessage = "dispatched";
         }
         results.set(connectorCode, {
           connector_code: connectorCode,
-          status: resp.ok ? "triggered" : "error",
+          status: runStatus === "skipped" ? "skipped" : resp.ok ? "triggered" : "error",
           response_status: resp.status,
-          detail: resp.ok ? "dispatched" : "dispatch_failed",
+          detail: runStatus === "skipped" ? runMessage : resp.ok ? "dispatched" : "dispatch_failed",
         });
       } else if (connectorCode === "sensorcommunity") {
         const resp = await callEdgeFunction(
@@ -2169,11 +2155,14 @@ serve(async (req) => {
         last_run_end: runEnd.toISOString(),
         last_run_status: runStatus,
         last_run_message: runMessage,
-        last_polled_at: runEnd.toISOString(),
+        ...(connectorCode === "sos" && runStatus !== "succeeded" && runStatus !== "partial"
+          ? {}
+          : { last_polled_at: runEnd.toISOString() }),
       });
       if (connectorCode) {
         let lastObservedAt: string | null = null;
-        if (lastResponse) {
+        // SOS freshness is known only for a selection confirmed by the handler.
+        if (lastResponse && (connectorCode !== "sos" || runScope.timeseriesIds !== undefined)) {
           try {
             lastObservedAt = await resolveLastObservedAt(
               connector?.id ?? null,
