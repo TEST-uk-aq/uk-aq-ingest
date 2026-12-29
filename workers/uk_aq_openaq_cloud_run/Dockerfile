@@ -10,6 +10,8 @@ COPY workers/uk_aq_openaq_cloud_run/run_service.ts /app/workers/uk_aq_openaq_clo
 COPY workers/shared/dropbox_error_log.ts /app/workers/shared/dropbox_error_log.ts
 
 # Reuse existing OpenAQ ingest implementation + shared helpers.
+COPY supabase/functions/ingest_openaq/poll_policy.ts /app/runtime/ingest_openaq/poll_policy.ts
+COPY supabase/functions/ingest_openaq/poll_policy.ts /app/supabase/functions/ingest_openaq/poll_policy.ts
 COPY supabase/functions/ingest_openaq/index.ts /app/runtime/ingest_openaq/index.ts
 COPY supabase/functions/ingest_openaq/ingestdb_observation_write.mjs /app/runtime/ingest_openaq/ingestdb_observation_write.mjs
 COPY supabase/functions/ingest_openaq/openaq_budget_database.ts /app/runtime/ingest_openaq/openaq_budget_database.ts

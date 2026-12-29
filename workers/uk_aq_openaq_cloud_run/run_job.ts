@@ -4,6 +4,21 @@ import {
   uploadErrorLogJsonToDropbox,
 } from "../shared/dropbox_error_log.ts";
 
+import {
+  loadOpenaqPolicyStations,
+  OPENAQ_DUE_RPC,
+  OPENAQ_LOCAL_RUN_POLICY,
+  OPENAQ_POLICY_RPC,
+  OPENAQ_SELECT_RPC,
+  type OpenaqPolicyScope,
+  type OpenaqStationRef,
+  openaqDiscoveryEnabled,
+  parseOpenaqDue,
+  parseOpenaqPolicy,
+  parseOpenaqSelection,
+  parseOpenaqStationRefs,
+} from "../../supabase/functions/ingest_openaq/poll_policy.ts";
+
 const CONNECTOR_CODE = (Deno.env.get("OPENAQ_CONNECTOR_CODE") || "openaq")
   .trim();
 const OPENAQ_SERVICE_REF =
@@ -203,11 +218,6 @@ type DispatchClaimRow = {
   connector_id: unknown;
   last_run_start: unknown;
   last_run_end: unknown;
-};
-
-type OpenAQStationRefRow = {
-  station_ref: unknown;
-  station_id: unknown;
 };
 
 type OpenAQHourlyUsageRow = {
@@ -515,97 +525,22 @@ async function postgrestRequest(
   return { ok: response.ok, status: response.status, text, data };
 }
 
-async function loadStationRefs(params: {
-  tieredLimit: number;
-  staleLimit: number;
-  tier1RetrySeconds: number;
-}): Promise<Array<{ station_ref: string; station_id: number | null }>> {
-  const bodyWithTier1 = {
-    batch_limit: Math.max(0, Math.trunc(params.tieredLimit)),
-    stale_limit: Math.max(0, Math.trunc(params.staleLimit)),
-    tier1_retry_seconds: Math.max(0, Math.trunc(params.tier1RetrySeconds)),
-  };
-  const bodyLegacy = {
-    batch_limit: Math.max(0, Math.trunc(params.tieredLimit)),
-    stale_limit: Math.max(0, Math.trunc(params.staleLimit)),
-  };
-  let response = await postgrestRequest(
-    "POST",
-    "rpc/uk_aq_rpc_openaq_select_station_refs",
-    {
-      schema: "uk_aq_public",
-      body: bodyWithTier1,
-    },
-  );
-  if (!response.ok) {
-    const fallback = await postgrestRequest(
-      "POST",
-      "rpc/uk_aq_rpc_openaq_select_station_refs",
-      {
-        schema: "uk_aq_public",
-        body: bodyLegacy,
-      },
-    );
-    if (fallback.ok) {
-      response = fallback;
-      console.warn(
-        "OpenAQ station selection fallback to legacy RPC signature (missing tier1_retry_seconds parameter).",
-      );
-    }
-  }
-  if (!response.ok) {
-    throw new Error(
-      `Failed to load OpenAQ station refs (${response.status}): ${response.text}`,
-    );
-  }
-  const rows = Array.isArray(response.data) ? response.data : [];
-  return rows
-    .map((row) => {
-      const obj = toObject(row) as OpenAQStationRefRow | null;
-      const stationRef = toStringOrNull(obj?.station_ref);
-      const stationId = toIntegerOrNull(obj?.station_id);
-      if (!stationRef) {
-        return null;
-      }
-      return {
-        station_ref: stationRef,
-        station_id: stationId,
-      };
-    })
-    .filter((row): row is { station_ref: string; station_id: number | null } =>
-      row !== null
-    );
-}
-
-async function loadEarliestNextDueAt(
-  connectorId: number,
-): Promise<string | null> {
-  const response = await postgrestRequest(
-    "POST",
-    "rpc/uk_aq_rpc_openaq_earliest_next_due_at",
-    {
-      schema: "uk_aq_public",
-      body: {
-        connector_id: connectorId,
-        service_ref: OPENAQ_SERVICE_REF,
-      },
-    },
-  );
-  if (!response.ok) {
-    const detail = response.text.trim().slice(0, 500);
-    throw new Error(
-      `Failed to load scoped OpenAQ next_due_at (${response.status})${
-        detail ? `: ${detail}` : ""
-      }`,
-    );
-  }
-  const rows = Array.isArray(response.data) ? response.data : [];
-  return toStringOrNull(toObject(rows[0])?.next_due_at);
+async function openaqPolicyRpc(
+  name: string,
+  body: Record<string, unknown>,
+): Promise<unknown> {
+  const response = await postgrestRequest("POST", `rpc/${name}`, {
+    schema: "uk_aq_public",
+    body,
+  });
+  if (!response.ok) throw new Error(`OpenAQ ${name} failed (HTTP ${response.status}).`);
+  return response.data;
 }
 
 async function buildIngestPayload(
   connector: ConnectorConfig | null,
   maxRequestsPerRun: number,
+  scope: OpenaqPolicyScope,
 ): Promise<{
   payload: Record<string, unknown>;
   configuredBatchLimit: number;
@@ -614,13 +549,12 @@ async function buildIngestPayload(
   staleLimit: number;
   tieredLimit: number;
   tier1RetrySeconds: number;
-  stationRows: Array<{ station_ref: string; station_id: number | null }>;
+  stationRows: OpenaqStationRef[];
+  selectionEmptyReason: string;
 }> {
   const payload: Record<string, unknown> = {
     ...REQUEST_PAYLOAD_OVERRIDES,
   };
-  const connectorCode = toStringOrNull(payload.connector_code) ||
-    CONNECTOR_CODE;
   const windowHours = getWindowHours(connector);
   const configuredBatchLimit = getBatchLimit(connector);
   const batchLimit = configuredBatchLimit;
@@ -631,13 +565,39 @@ async function buildIngestPayload(
   const tier1RetrySeconds =
     toPositiveIntegerOrNull(payload.tier1_retry_seconds) ??
       DEFAULT_TIER1_RETRY_SECONDS;
-  const stationRows = await loadStationRefs({
-    tieredLimit,
-    staleLimit,
-    tier1RetrySeconds,
-  });
+  const allowDiscovery = openaqDiscoveryEnabled(Deno.env.get("OPENAQ_INGEST_STATION_FETCH"));
+  let stationRows: OpenaqStationRef[];
+  let selectionEmptyReason = "no_station_refs";
+  if (payload.station_refs !== undefined) {
+    const refs = parseOpenaqStationRefs(payload.station_refs);
+    const stations = await loadOpenaqPolicyStations(openaqPolicyRpc, scope, refs);
+    if (!allowDiscovery && stations.some((station) => !station.sensors.length)) {
+      throw new Error("OpenAQ station has no confirmed sensor catalogue.");
+    }
+    stationRows = stations.filter((station) =>
+      station.sensors.some((sensor) => sensor.enabled) ||
+      (allowDiscovery && !station.sensors.length)
+    );
+    selectionEmptyReason = "no_eligible_work";
+  } else {
+    const selection = parseOpenaqSelection(
+      await openaqPolicyRpc(OPENAQ_SELECT_RPC, {
+        ...scope,
+        p_batch_limit: tieredLimit,
+        p_stale_limit: staleLimit,
+        p_tier1_retry_seconds: tier1RetrySeconds,
+        p_allow_discovery: allowDiscovery,
+      }),
+      tieredLimit + staleLimit,
+    );
+    stationRows = selection.stations;
+    if (!stationRows.length && selection.hasEligibleWork === null) {
+      throw new Error("OpenAQ scheduling catalogue is incomplete.");
+    }
+    if (selection.hasEligibleWork === false) selectionEmptyReason = "no_eligible_work";
+  }
 
-  payload.connector_code = connectorCode;
+  payload.connector_code = CONNECTOR_CODE;
   payload.window_hours = windowHours;
   payload.batch_size = batchLimit;
   payload.max_requests_per_run = maxRequestsPerRun;
@@ -653,6 +613,7 @@ async function buildIngestPayload(
     tieredLimit,
     tier1RetrySeconds,
     stationRows,
+    selectionEmptyReason,
   };
 }
 
@@ -1874,10 +1835,18 @@ async function scheduleNextCheck(
   runStatus: string,
   failure: boolean,
   rateLimitResetAt: string | null,
+  scope: OpenaqPolicyScope | null,
 ): Promise<void> {
   let earliestNextDueAt: string | null = null;
   try {
-    earliestNextDueAt = await loadEarliestNextDueAt(connectorId);
+    if (!scope) throw new Error("OpenAQ run policy unavailable.");
+    const due = parseOpenaqDue(await openaqPolicyRpc(OPENAQ_DUE_RPC, scope));
+    if (due.hasEligibleWork === false) {
+      logSummary("task_schedule_skipped", { connector_id: connectorId, reason: "no_eligible_work" });
+      return;
+    }
+    if (due.hasEligibleWork === null) throw new Error("OpenAQ scheduling catalogue is incomplete.");
+    earliestNextDueAt = due.nextDueAt;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     logSummary("next_due_lookup_failed", {
@@ -2120,6 +2089,19 @@ async function main(): Promise<void> {
       fallback_cap: OPENAQ_MAX_REQUESTS_PER_HOUR,
     });
   }
+  let scope: OpenaqPolicyScope | null = null;
+  try {
+    scope = {
+      p_connector_id: connectorId,
+      p_service_ref: OPENAQ_SERVICE_REF,
+      p_policy: parseOpenaqPolicy(await openaqPolicyRpc(OPENAQ_POLICY_RPC, {})),
+    };
+  } catch (error) {
+    logSummary("openaq_policy_load_failed", {
+      connector_id: connectorId,
+      error: shortError(error),
+    });
+  }
   if (hourlyBudget.remaining < normalMaxRequestsPerRun) {
     const budgetWaitUntil = laterFutureTimestampIso(
       hourlyBudget.capacityAvailableAt,
@@ -2152,6 +2134,7 @@ async function main(): Promise<void> {
       "skipped",
       false,
       budgetWaitUntil,
+      scope,
     );
     logSummary("skipped", {
       reason: "hourly_budget_wait",
@@ -2169,24 +2152,45 @@ async function main(): Promise<void> {
     return;
   }
 
-  const payloadPlan = await buildIngestPayload(
-    connector,
-    normalMaxRequestsPerRun,
-  );
-  if (!payloadPlan.stationRows.length) {
-    markSkipped("no_station_refs");
+  let payloadPlan: Awaited<ReturnType<typeof buildIngestPayload>>;
+  try {
+    if (!scope) throw new Error("OpenAQ run policy unavailable.");
+    payloadPlan = await buildIngestPayload(connector, normalMaxRequestsPerRun, scope);
+  } catch (error) {
+    const reason = scope ? "openaq_policy_selection_failed" : "openaq_policy_load_failed";
+    const endedAt = new Date().toISOString();
     enterStage("post_ingest");
-    await recordSkippedRun(connectorId, runStartedAtIso, "no_station_refs");
+    await updateConnectorRun(connectorId, runStartedAtIso, endedAt, "failed", reason);
+    await insertRunRow(connectorId, runStartedAtIso, endedAt, "failed", reason, {
+      ok: false, status: 502, body: null, raw: "",
+    }, { run_status: "failed", run_message: reason, requests_total: 0 }, 0);
+    logSummary(reason, { connector_id: connectorId, error: shortError(error) });
+    enterStage("next_check");
+    await scheduleNextCheck(connectorId, "failed_retry", "failed", true, null, scope);
+    throw error;
+  }
+
+  if (!payloadPlan.stationRows.length) {
+    const reason = payloadPlan.selectionEmptyReason;
+    markSkipped(reason);
+    enterStage("post_ingest");
+    await recordSkippedRun(connectorId, runStartedAtIso, reason, {
+      requests_total: 0,
+      stations_selected: 0,
+      stations_polled: 0,
+      series_polled: 0,
+    });
     enterStage("next_check");
     await scheduleNextCheck(
       connectorId,
-      "no_station_refs",
+      reason,
       "skipped",
       false,
       null,
+      scope,
     );
     logSummary("skipped", {
-      reason: "no_station_refs",
+      reason,
       trigger_mode: OPENAQ_TRIGGER_MODE,
       connector_id: connectorId,
       max_requests_per_hour: hourlyBudget.cap,
@@ -2231,6 +2235,14 @@ async function main(): Promise<void> {
     env: {
       ...Deno.env.toObject(),
       SB_UK_AQ_CRON_SECRET: CRON_SECRET,
+      [OPENAQ_LOCAL_RUN_POLICY]: JSON.stringify({
+        policy: scope.p_policy,
+        selection: {
+          has_eligible_work: true,
+          count: payloadPlan.stationRows.length,
+          rows: payloadPlan.stationRows,
+        },
+      }),
     },
     stdout: "inherit",
     stderr: "inherit",
@@ -2499,6 +2511,7 @@ async function main(): Promise<void> {
           runStatus,
           runFailed,
           rateLimitResetAt,
+          scope,
         );
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);

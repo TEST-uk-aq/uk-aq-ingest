@@ -1971,6 +1971,11 @@ serve(async (req) => {
           dispatchStartedAtMs,
         );
         lastResponse = { status: resp.status, body: resp.body };
+        const payload = resp.body as {
+          run_status?: string;
+          skipped_reason?: string;
+          partial?: boolean;
+        } | null;
         if (!resp.ok) {
           runStatus = "failed";
           runMessage = `HTTP ${resp.status}`;
@@ -1984,15 +1989,22 @@ serve(async (req) => {
               response_body: resp.body,
             },
           });
+        } else if (payload?.run_status === "skipped" ||
+                   (resp.body as { status?: string } | null)?.status === "no_station_refs_selected") {
+          runStatus = "skipped";
+          runMessage = payload?.skipped_reason || "no_station_refs";
+        } else if (payload?.partial === true) {
+          runStatus = "partial";
+          runMessage = getPartialBudgetReason(resp.body) || "openaq_partial";
         } else {
           runStatus = "succeeded";
           runMessage = "dispatched";
         }
         results.set(connectorCode, {
           connector_code: connectorCode,
-          status: resp.ok ? "triggered" : "error",
+          status: runStatus === "skipped" ? "skipped" : resp.ok ? "triggered" : "error",
           response_status: resp.status,
-          detail: resp.ok ? "dispatched" : "dispatch_failed",
+          detail: resp.ok ? runMessage : "dispatch_failed",
         });
       } else if (connectorCode === "blondon_communities") {
         const batchLimit = getBatchLimit(connector, connectorCode);
@@ -2155,14 +2167,25 @@ serve(async (req) => {
         last_run_end: runEnd.toISOString(),
         last_run_status: runStatus,
         last_run_message: runMessage,
-        ...(connectorCode === "sos" && runStatus !== "succeeded" && runStatus !== "partial"
+        ...((connectorCode === "sos" || connectorCode === "openaq") &&
+          runStatus !== "succeeded" && runStatus !== "partial"
           ? {}
           : { last_polled_at: runEnd.toISOString() }),
       });
       if (connectorCode) {
         let lastObservedAt: string | null = null;
-        // SOS freshness is known only for a selection confirmed by the handler.
-        if (lastResponse && (connectorCode !== "sos" || runScope.timeseriesIds !== undefined)) {
+        if (connectorCode === "openaq") {
+          const observed = lastResponse?.body as {
+            eligible_freshness_confirmed?: boolean;
+            last_observed_at?: unknown;
+          } | null;
+          if ((runStatus === "succeeded" || runStatus === "partial") &&
+              observed?.eligible_freshness_confirmed === true &&
+              typeof observed.last_observed_at === "string" &&
+              Number.isFinite(Date.parse(observed.last_observed_at))) {
+            lastObservedAt = observed.last_observed_at;
+          }
+        } else if (lastResponse && (connectorCode !== "sos" || runScope.timeseriesIds !== undefined)) {
           try {
             lastObservedAt = await resolveLastObservedAt(
               connector?.id ?? null,
