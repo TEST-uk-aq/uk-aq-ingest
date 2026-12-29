@@ -190,10 +190,13 @@ export async function loadOpenaqPolicyStations(
             enabled,
             property_id,
             property_code,
+            // Absent until the database applies the averaging-period rule.
+            averaging_excluded = false,
           } = object(item, "sensor identity");
           if (
             !positiveId(timeseries_id) || !sourceRef(timeseries_ref) ||
             typeof active !== "boolean" || typeof enabled !== "boolean" ||
+            typeof averaging_excluded !== "boolean" ||
             sensorIds.has(timeseries_id) || sensorRefs.has(timeseries_ref)
           ) {
             throw new Error("Invalid or ambiguous OpenAQ sensor identity.");
@@ -204,8 +207,9 @@ export async function loadOpenaqPolicyStations(
           if (
             active
               ? !property || property.code !== property_code ||
-                property.poll_enabled !== enabled
-              : property_id !== null || property_code !== null || enabled
+                enabled !== (property.poll_enabled && !averaging_excluded)
+              : property_id !== null || property_code !== null || enabled ||
+                averaging_excluded
           ) {
             throw new Error(
               "OpenAQ sensor identity conflicts with the run policy.",

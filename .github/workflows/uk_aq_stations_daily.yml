@@ -505,6 +505,22 @@ jobs:
             exit 1
           fi
 
+      # Source failures and budget denials exit 0. A database failure fails this
+      # step and the job, but later stages use always() and still run.
+      - name: Check OpenAQ averaging periods
+        id: check_openaq_averaging
+        if: always() && !cancelled() && steps.sync_openaq_stations.outcome == 'success' && steps.resume_openaq_polling.outcome == 'success'
+        timeout-minutes: 40
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL || secrets.DATABASE_URL }}
+          OPENAQ_API_KEY: ${{ secrets.OPENAQ_API_KEY }}
+          OPENAQ_AVERAGING_CHECK_MAX_REQUESTS: ${{ vars.OPENAQ_AVERAGING_CHECK_MAX_REQUESTS || '300' }}
+          OPENAQ_SHARED_BUDGET_KEY: ${{ vars.OPENAQ_SHARED_BUDGET_KEY || 'openaq' }}
+          OPENAQ_SHARED_BUDGET_MINUTE_LIMIT: ${{ vars.OPENAQ_SHARED_BUDGET_MINUTE_LIMIT || '50' }}
+          OPENAQ_SHARED_BUDGET_HOUR_LIMIT: ${{ vars.OPENAQ_SHARED_BUDGET_HOUR_LIMIT || '1900' }}
+        run: |
+          python3 scripts/openaq/openaq_averaging_check.py --catalogue openaq_stations.json
+
 
       - name: Discover Sensor.Community stations (optional)
         id: export_sensorcommunity_stations
