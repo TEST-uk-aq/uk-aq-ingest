@@ -1232,7 +1232,7 @@ class SupabaseWriter:
         self,
         items: Iterable[Dict[str, Any]],
         connector_id: int,
-    ) -> Dict[str, int]:
+    ) -> Dict[str, Tuple[int, Optional[int]]]:
         payload_by_source_label: Dict[str, Dict[str, Any]] = {}
         for item in items:
             if not item or not isinstance(item, dict):
@@ -1259,10 +1259,22 @@ class SupabaseWriter:
                 row["notation"] = notation
         payload = list(payload_by_source_label.values())
         results = upsert_phenomena_via_rpc(self.public, payload)
-        return {
-            source_label: int(row["phenomenon_id"])
-            for source_label, row in results.items()
-        }
+        # Keep the canonical property returned by the same mapping RPC that
+        # writes the phenomenon. A null property is valid only when the RPC
+        # explicitly returns it without a mapping warning.
+        identities: Dict[str, Tuple[int, Optional[int]]] = {}
+        if set(results) != set(payload_by_source_label):
+            raise RuntimeError("Unexpected SOS phenomenon mapping result scope.")
+        for source_label, row in results.items():
+            if row.get("connector_id") != connector_id or "observed_property_id" not in row:
+                raise RuntimeError(f"Incomplete SOS phenomenon mapping for {source_label!r}.")
+            phenomenon_id = int(row["phenomenon_id"])
+            property_id = row["observed_property_id"]
+            property_id = int(property_id) if property_id is not None else None
+            if phenomenon_id <= 0 or (property_id is not None and property_id <= 0):
+                raise RuntimeError(f"Invalid SOS phenomenon identity for {source_label!r}.")
+            identities[source_label] = (phenomenon_id, property_id)
+        return identities
 
     def get_ref_id_map(
         self,
@@ -1368,7 +1380,7 @@ class SupabaseWriter:
         feature_id_map: Dict[str, int],
         procedure_id_map: Dict[str, int],
         offering_id_map: Dict[str, int],
-        phenomenon_id_map: Dict[str, int],
+        phenomenon_id_map: Dict[str, Tuple[int, Optional[int]]],
         station_label_map: Optional[Dict[str, List[int]]] = None,
         station_geometry_by_id: Optional[Dict[int, Tuple[float, float]]] = None,
     ) -> int:
@@ -1405,7 +1417,14 @@ class SupabaseWriter:
             phen_source_label = None
             if isinstance(ts.get("phenomenon"), dict):
                 phenomenon = ts["phenomenon"]
-                phen_source_label = phenomenon.get("source_label") or phenomenon.get("eionet_uri")
+                phen_source_label = (
+                    phenomenon.get("source_label") or phenomenon.get("eionet_uri")
+                    or phenomenon.get("id")
+                )
+            identity = phenomenon_id_map.get(str(phen_source_label)) if phen_source_label else None
+            if identity is None:
+                raise RuntimeError(f"Missing canonical SOS phenomenon for timeseries {ts.get('id')!r}.")
+            phenomenon_id, observed_property_id = identity
             first_value_at = _parse_timestamp(
                 ts.get("firstValueTimestamp")
                 if ts.get("firstValueTimestamp") is not None
@@ -1428,9 +1447,8 @@ class SupabaseWriter:
                 "offering_id": offering_id_map.get(str(offering_ref)) if offering_ref is not None else None,
                 "feature_id": feature_id_map.get(str(feature_ref)) if feature_ref is not None else None,
                 "procedure_id": procedure_id_map.get(str(procedure_ref)) if procedure_ref is not None else None,
-                "phenomenon_id": (
-                    phenomenon_id_map.get(str(phen_source_label)) if phen_source_label else None
-                ),
+                "phenomenon_id": phenomenon_id,
+                "observed_property_id": observed_property_id,
                 "category_id": category_id_map.get(str(category_ref)) if category_ref is not None else None,
                 "extras": ts.get("extras") or ts.get("parameters"),
                 "rendering_hints": ts.get("renderingHints"),
@@ -1446,10 +1464,50 @@ class SupabaseWriter:
             rows.append(row)
         rows = [row for row in rows if row.get("timeseries_ref")]
         if rows:
+            expected = {
+                row["timeseries_ref"]: (row["phenomenon_id"], row["observed_property_id"])
+                for row in rows
+            }
+            if len(expected) != len(rows):
+                raise RuntimeError("Duplicate SOS timeseries references in discovery.")
+            existing = self._read_timeseries_property_links(connector_id, service_ref, list(expected))
+            for ref, (old_phenomenon_id, old_property_id) in existing.items():
+                new_phenomenon_id, new_property_id = expected[ref]
+                if (
+                    (old_phenomenon_id is not None and old_phenomenon_id != new_phenomenon_id)
+                    or (old_property_id is not None and old_property_id != new_property_id)
+                ):
+                    raise RuntimeError(f"SOS timeseries property identity change refused for {ref!r}.")
             self.core.table("timeseries").upsert(
                 rows, on_conflict="connector_id,service_ref,timeseries_ref"
             ).execute()
+            confirmed = self._read_timeseries_property_links(connector_id, service_ref, list(expected))
+            if confirmed != expected:
+                raise RuntimeError("SOS timeseries property link readback did not match discovery.")
         return label_match_count
+
+    def _read_timeseries_property_links(
+        self, connector_id: int, service_ref: str, refs: Sequence[str]
+    ) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+        links: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+        for chunk in _chunked(list(refs), 500):
+            response = (
+                self.core.table("timeseries")
+                .select("timeseries_ref,phenomenon_id,observed_property_id")
+                .eq("connector_id", connector_id)
+                .eq("service_ref", str(service_ref))
+                .in_("timeseries_ref", chunk)
+                .execute()
+            )
+            results = response.data if hasattr(response, "data") else response.get("data")
+            if not isinstance(results, list):
+                raise RuntimeError("Invalid SOS timeseries property link response.")
+            for row in results:
+                ref = row["timeseries_ref"]
+                if ref not in chunk or ref in links:
+                    raise RuntimeError("Unexpected or duplicate SOS timeseries property link.")
+                links[ref] = (row["phenomenon_id"], row["observed_property_id"])
+        return links
 
     def _fetch_timeseries_lifecycle_rows(
         self,
