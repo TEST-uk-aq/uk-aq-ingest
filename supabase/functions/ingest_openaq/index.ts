@@ -1692,6 +1692,7 @@ function recordOpenaqRateLimit(resp: Response, bodyTimedOut = false) {
 async function fetchOpenaqResponse(
   url: string,
   runtime: OpenAQSourceRuntime,
+  isGapRequest: boolean,
 ): Promise<{ resp: Response; payload: unknown }> {
   const controller = new AbortController();
   const headers = openaqHeaders();
@@ -1703,6 +1704,9 @@ async function fetchOpenaqResponse(
   try {
     requireOpenaqSourceRuntime(runtime);
     requestBudgetState.total += 1;
+    if (isGapRequest) {
+      requestBudgetState.gapExecutedRequests += 1;
+    }
     resp = await fetch(url, { headers, signal: controller.signal }).catch(
       (err) => {
         throw new OpenAQNetworkError(
@@ -1734,6 +1738,7 @@ async function openaqRequest(
   params: Record<string, string | number>,
   runtime: OpenAQSourceRuntime,
   rawRecorder?: RawRecorder | null,
+  isGapRequest = false,
 ): Promise<unknown> {
   const url = new URL(`${OPENAQ_BASE_URL}/${path.replace(/^\//, "")}`);
   for (const [key, value] of Object.entries(params)) {
@@ -1776,7 +1781,11 @@ async function openaqRequest(
     let resp: Response;
     let payload: unknown;
     try {
-      ({ resp, payload } = await fetchOpenaqResponse(url.toString(), runtime));
+      ({ resp, payload } = await fetchOpenaqResponse(
+        url.toString(),
+        runtime,
+        isGapRequest,
+      ));
     } catch (err) {
       if (
         err instanceof OpenAQNetworkError && attempt < retries &&
@@ -1926,6 +1935,7 @@ async function listHourlyMeasurements(
       params,
       runtime,
       rawRecorder,
+      true,
     );
     pages += 1;
     const payloadResults = (payload as { results?: unknown } | null)?.results;
@@ -3411,7 +3421,6 @@ serve(async (req) => {
           });
         }
         let hourly: OpenAQHourlyRecord[] = [];
-        const requestsBeforeGapQuery = requestBudgetState.total;
         try {
           const hourlyResult = await listHourlyMeasurements(
             timeseriesRef,
@@ -3436,10 +3445,6 @@ serve(async (req) => {
             });
           }
         } catch (err) {
-          requestBudgetState.gapExecutedRequests += Math.max(
-            0,
-            requestBudgetState.total - requestsBeforeGapQuery,
-          );
           const warningContext = {
             station_id: stationId,
             timeseries_ref: timeseriesRef,
@@ -3474,10 +3479,6 @@ serve(async (req) => {
           }
           continue;
         }
-        requestBudgetState.gapExecutedRequests += Math.max(
-          0,
-          requestBudgetState.total - requestsBeforeGapQuery,
-        );
         if (stationId === debugStationId) {
           logLine("INFO", "OpenAQ debug timeseries fetched", {
             station_id: stationId,
