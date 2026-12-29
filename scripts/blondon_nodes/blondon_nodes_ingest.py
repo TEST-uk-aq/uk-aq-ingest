@@ -15,6 +15,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import requests
@@ -90,6 +91,8 @@ def chunked(values: Sequence[Any], size: int) -> List[Sequence[Any]]:
 def timeseries_reference_matches(
     existing: Mapping[str, Any], expected: Mapping[str, Any]
 ) -> bool:
+    if "ended_at" not in existing or existing["ended_at"] is not None:
+        return False
     for field in TIMESERIES_REFERENCE_FIELDS:
         if field in {"id", "extras"}:
             continue
@@ -382,18 +385,80 @@ class SupabaseWriter:
         self.reference_repair_errors: List[str] = []
 
     def fetch_connector(self) -> Dict[str, Any]:
-        resp = self.core.table("connectors").select("id,poll_enabled,poll_window_hours,poll_interval_minutes,poll_timeseries_batch_size").eq("connector_code", CONNECTOR_CODE).limit(1).execute()
+        resp = self.core.table("connectors").select("id,connector_code,poll_enabled,poll_window_hours,poll_interval_minutes,poll_timeseries_batch_size").eq("connector_code", CONNECTOR_CODE).limit(1).execute()
         rows = resp.data if hasattr(resp, "data") else resp.get("data")
-        if not rows:
+        if not rows or rows[0].get("connector_code") != CONNECTOR_CODE:
             raise RuntimeError("Connector not found for blondon_nodes. Run the station import first.")
         return dict(rows[0])
+
+    def load_property_policy(self) -> Tuple[Mapping[str, Any], ...]:
+        try:
+            rows = self.public.rpc("uk_aq_rpc_observed_property_policy_v1", {}).execute().data
+        except Exception:
+            raise RuntimeError("Nodes could not read the IngestDB observed-property policy") from None
+        if not isinstance(rows, list) or not rows:
+            raise RuntimeError("Nodes observed-property policy is empty or unreadable")
+
+        previous_id = 0
+        codes = set()
+        for row in rows:
+            if not isinstance(row, dict) or set(row) != {
+                "id", "code", "poll_enabled", "public_display_enabled"
+            }:
+                raise RuntimeError("Malformed Nodes observed-property policy row")
+            property_id, code = row["id"], row["code"]
+            if (
+                type(property_id) is not int or not previous_id < property_id <= 2**63 - 1
+                or not isinstance(code, str) or not code or code != code.strip() or code in codes
+                or type(row["poll_enabled"]) is not bool
+                or type(row["public_display_enabled"]) is not bool
+            ):
+                raise RuntimeError("Invalid or duplicate Nodes observed-property policy identity")
+            previous_id = property_id
+            codes.add(code)
+        if not {config["observed_property_code"] for config in SPECIES_CONFIG.values()} <= codes:
+            raise RuntimeError("Nodes observed-property policy is missing a required species")
+
+        # Confirm completeness against non-flag metadata, without rereading policy.
+        for batch in chunked(rows, 200):
+            ids = [row["id"] for row in batch]
+            try:
+                catalogue = (
+                    self.core.table("observed_properties").select("id,code")
+                    .in_("id", ids).order("id").execute().data
+                )
+            except Exception:
+                raise RuntimeError("Nodes could not verify the policy catalogue identities") from None
+            if catalogue != [{"id": row["id"], "code": row["code"]} for row in batch]:
+                raise RuntimeError("Nodes observed-property policy catalogue identities differ")
+        try:
+            count = self.core.table("observed_properties").select(
+                "id", count="exact", head=True
+            ).execute().count
+        except Exception:
+            raise RuntimeError("Nodes could not verify completeness of the policy catalogue") from None
+        if count != len(rows):
+            raise RuntimeError("Nodes observed-property policy catalogue count differs")
+        return tuple(MappingProxyType(dict(row)) for row in rows)
 
     def fetch_active_stations(self, connector_id: int, site_code: Optional[str]) -> List[Dict[str, Any]]:
         query = self.core.table("stations").select("id,station_ref,station_name,label").eq("connector_id", connector_id).eq("service_ref", SERVICE_REF).filter("removed_at", "is", "null").order("station_ref")
         if site_code:
             query = query.eq("station_ref", site_code)
         resp = query.execute()
-        return resp.data if hasattr(resp, "data") else resp.get("data") or []
+        rows = (resp.data if hasattr(resp, "data") else resp.get("data")) or []
+        ids, refs = set(), set()
+        for row in rows:
+            station_id, ref = row.get("id"), row.get("station_ref")
+            if (
+                type(station_id) is not int or station_id <= 0 or station_id in ids
+                or not isinstance(ref, str) or not ref or ref != ref.strip() or ref in refs
+                or (site_code is not None and ref != site_code)
+            ):
+                raise RuntimeError("Invalid or duplicate active Nodes station identity")
+            ids.add(station_id)
+            refs.add(ref)
+        return rows
 
     def fetch_station_checkpoints(self, station_ids: Sequence[int]) -> Dict[int, Dict[str, Any]]:
         out: Dict[int, Dict[str, Any]] = {}
@@ -411,6 +476,65 @@ class SupabaseWriter:
     ) -> Tuple[Dict[str, int], Dict[str, int]]:
         return upsert_nodes_phenomena(self.public, connector_id, species)
 
+    def resolve_phenomena(
+        self, connector_id: int, species: Sequence[str],
+        policy_by_code: Mapping[str, Mapping[str, Any]], *, repair: bool,
+    ) -> Tuple[Dict[str, int], Dict[str, int]]:
+        definitions = {SPECIES_CONFIG[sp]["source_label"]: SPECIES_CONFIG[sp] for sp in species}
+        property_ids = {
+            label: policy_by_code[config["observed_property_code"]]["id"]
+            for label, config in definitions.items()
+        }
+        mappings = self.core.table("observed_property_mappings").select(
+            "source_label,observed_property_id,observed_property_code,mapping_kind,is_aqi_eligible"
+        ).eq("connector_id", connector_id).eq("is_active", True).in_(
+            "source_label", list(definitions)
+        ).execute().data
+        expected = [
+            {
+                "source_label": label,
+                "observed_property_id": property_ids[label],
+                "observed_property_code": config["observed_property_code"],
+                "mapping_kind": config["mapping_kind"],
+                "is_aqi_eligible": config["is_aqi_eligible"],
+            }
+            for label, config in definitions.items()
+        ]
+        if sorted(mappings or [], key=lambda row: row["source_label"]) != sorted(
+            expected, key=lambda row: row["source_label"]
+        ):
+            raise RuntimeError("Nodes canonical phenomenon mappings conflict with the run policy")
+
+        def read_ids() -> Dict[str, int]:
+            rows = self.core.table("phenomena").select(
+                "id,source_label,observed_property_id"
+            ).eq("connector_id", connector_id).in_("source_label", list(definitions)).execute().data
+            ids = {}
+            for row in rows or []:
+                label = row["source_label"]
+                if (
+                    label not in property_ids or label in ids
+                    or row["observed_property_id"] != property_ids[label]
+                    or type(row["id"]) is not int or row["id"] <= 0
+                ):
+                    raise RuntimeError("Nodes persisted phenomenon identity conflicts with the run policy")
+                ids[label] = row["id"]
+            return ids
+
+        ids = read_ids()
+        missing = [sp for sp in species if SPECIES_CONFIG[sp]["source_label"] not in ids]
+        if missing and repair:
+            created, properties = self.upsert_phenomena(connector_id, missing)
+            if properties != {label: property_ids[label] for label in created}:
+                raise RuntimeError("Nodes phenomenon repair returned conflicting canonical identities")
+            expected_ids = ids | created
+            ids = read_ids()
+            if ids != expected_ids:
+                raise RuntimeError("Nodes phenomenon repair did not preserve persisted identities")
+        if ids.keys() != property_ids.keys():
+            raise RuntimeError("Nodes persisted phenomenon identity is missing")
+        return ids, property_ids
+
     def _read_timeseries_references(
         self, connector_id: int, refs: Sequence[str]
     ) -> Dict[str, Dict[str, Any]]:
@@ -420,19 +544,30 @@ class SupabaseWriter:
                 stored_rows = self.timeseries_read_database.read_timeseries_references(
                     connector_id, refs_chunk
                 )
+                lifecycle = self.core.table("timeseries").select("id,ended_at").eq(
+                    "connector_id", connector_id
+                ).in_("timeseries_ref", refs_chunk).execute().data
+                ended_by_id = {row["id"]: row["ended_at"] for row in lifecycle or []}
+                if len(ended_by_id) != len(stored_rows) or any(
+                    row["id"] not in ended_by_id for row in stored_rows
+                ):
+                    raise RuntimeError("Nodes timeseries lifecycle read disagrees with persisted references")
+                stored_rows = [
+                    {**row, "ended_at": ended_by_id[row["id"]]} for row in stored_rows
+                ]
             else:
                 resp = self.core.table("timeseries").select(
-                    ",".join(TIMESERIES_REFERENCE_FIELDS)
+                    ",".join((*TIMESERIES_REFERENCE_FIELDS, "ended_at"))
                 ).eq("connector_id", connector_id).in_("timeseries_ref", refs_chunk).execute()
                 stored_rows = resp.data or []
             for row in stored_rows:
                 ref = str(row["timeseries_ref"])
-                if ref in result:
-                    raise RuntimeError(f"Duplicate stored Nodes timeseries identity: {ref}")
+                if ref not in refs_chunk or ref in result:
+                    raise RuntimeError("Unexpected or duplicate stored Nodes timeseries identity")
                 result[ref] = dict(row)
         return result
 
-    def upsert_timeseries(self, rows: Sequence[Dict[str, Any]]) -> Dict[str, int]:
+    def upsert_timeseries(self, rows: Sequence[Dict[str, Any]], *, repair: bool = True) -> Dict[str, int]:
         if not rows:
             return {}
         expected_by_ref = {str(row["timeseries_ref"]): row for row in rows}
@@ -441,7 +576,7 @@ class SupabaseWriter:
             raise RuntimeError("Duplicate generated Nodes timeseries identities")
         connector_id = rows[0]["connector_id"]
         before = self._read_timeseries_references(connector_id, refs)
-        missing_rows = [row for row in rows if row["timeseries_ref"] not in before]
+        missing_rows = [row for row in rows if repair and row["timeseries_ref"] not in before]
         missing_by_station: Dict[str, List[Dict[str, Any]]] = {}
         for row in missing_rows:
             extras = row.get("extras") or {}
@@ -471,7 +606,7 @@ class SupabaseWriter:
             )
             and len({actual["id"] for actual in before.values()}) == len(refs)
         )
-        final = before if reuse_initial_references else self._read_timeseries_references(
+        final = before if not repair or reuse_initial_references else self._read_timeseries_references(
             connector_id, refs
         )
 
@@ -479,13 +614,18 @@ class SupabaseWriter:
         unresolved: List[str] = []
         for ref, expected in expected_by_ref.items():
             actual = final.get(ref)
-            if actual is None or not timeseries_reference_matches(actual, expected):
+            if (
+                actual is None or type(actual.get("id")) is not int or actual["id"] <= 0
+                or not timeseries_reference_matches(actual, expected)
+            ):
                 unresolved.append(ref)
                 continue
             if ref in before and int(actual["id"]) != int(before[ref]["id"]):
                 unresolved.append(ref)
                 continue
             out[ref] = int(actual["id"])
+        if len(set(out.values())) != len(out):
+            raise RuntimeError("Duplicate numeric Nodes timeseries identity")
         self.unresolved_timeseries_refs = unresolved
         unresolved_set = set(unresolved)
         self.missing_refs_repaired = sum(
@@ -758,28 +898,30 @@ def select_due_stations(
     now: datetime,
     bypass_due: bool,
     limit: Optional[int],
+    use_pooled_schedule: bool = True,
 ) -> List[Dict[str, Any]]:
     due = []
     for station in stations:
         checkpoint = checkpoints.get(int(station["id"]), {})
-        next_due = parse_iso(checkpoint.get("next_due_at"))
-        if bypass_due or next_due is None or next_due <= now:
-            due.append(station)
-
-    def sort_key(station: Dict[str, Any]) -> Tuple[Any, ...]:
-        checkpoint = checkpoints.get(int(station["id"]), {})
         last_polled = parse_iso(checkpoint.get("last_polled_at"))
         next_due = parse_iso(checkpoint.get("next_due_at"))
-        return (
+        if not use_pooled_schedule:
+            # A prior due time may include an excluded species and pooled lag.
+            prompt_due = last_polled + timedelta(minutes=5) if last_polled else None
+            next_due = min(next_due, prompt_due) if next_due and prompt_due else prompt_due
+        if not bypass_due and next_due is not None and next_due > now:
+            continue
+        order = (
             last_polled is not None,
             last_polled or datetime.min.replace(tzinfo=timezone.utc),
             next_due is not None,
             next_due or datetime.min.replace(tzinfo=timezone.utc),
             str(station.get("station_ref") or ""),
         )
+        due.append((order, station))
 
-    due.sort(key=sort_key)
-    return due[:limit] if limit is not None else due
+    due.sort(key=lambda entry: entry[0])
+    return [station for _, station in due[:limit]]
 
 
 def json_object(value: Any) -> Dict[str, Any]:
@@ -826,12 +968,14 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
+def run_ingest(
+    args: argparse.Namespace, raw_capture: NodesRawCapture, *, scheduled: bool = False
+) -> int:
     load_retention("blondon_nodes")
     run_started = time.monotonic()
     days = retention_days()
-    species = parse_species(args.species)
-    if not species:
+    requested_species = parse_species(args.species)
+    if not requested_species:
         raise SystemExit("No valid species selected.")
     api_key = (args.api_key or os.getenv("BLONDON_NODES_API_KEY") or "").strip()
     if not api_key:
@@ -839,20 +983,31 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
     writer = SupabaseWriter()
     connector = writer.fetch_connector()
     connector_id = int(connector["id"])
+    connector_disabled = connector.get("poll_enabled") is False and not (args.start_time or args.site_code)
+    policy = () if connector_disabled else writer.load_property_policy()
+    policy_by_code = {row["code"]: row for row in policy}
+    enabled_species = {
+        sp for sp, config in SPECIES_CONFIG.items()
+        if policy_by_code and policy_by_code[config["observed_property_code"]]["poll_enabled"]
+    }
+    species = [sp for sp in requested_species if sp in enabled_species]
+    use_pooled_schedule = len(enabled_species) == len(DEFAULT_SPECIES)
 
     def recent_recovery(skip_reason: Optional[str] = None) -> Dict[str, Any]:
-        if args.dry_run or any((args.site_code, args.start_time, args.end_time,
-                                args.species, args.max_stations, args.max_api_calls)):
+        if skip_reason is None and (
+            not scheduled or args.dry_run or any((args.site_code, args.start_time, args.end_time,
+                                                 args.species, args.max_stations, args.max_api_calls))
+        ):
             skip_reason = "manual_or_dry_run"
         return run_recent_recovery(
             writer=writer, api_key=api_key, raw_capture=raw_capture,
             client_factory=BreatheLondonNodesClient, build_rows=build_rows,
             observs_factory=ObservsWriter, run_started=run_started,
-            skip_reason=skip_reason,
+            skip_reason=skip_reason, policy=policy, connector_id=connector_id, service_ref=SERVICE_REF,
         )
 
-    if connector.get("poll_enabled") is False and not (args.start_time or args.site_code):
-        LOG.info("Connector blondon_nodes poll_enabled=false; exiting normal scheduled run.")
+    def skip(reason: str) -> int:
+        recovery = recent_recovery(None if reason == "no_due_stations" else reason)
         raw_capture.finalize_safely()
         emit_run_summary(
             {
@@ -860,12 +1015,13 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
                 "connector_id": connector_id,
                 "connector_code": CONNECTOR_CODE,
                 "run_status": "skipped",
-                "run_message": "poll_disabled",
+                "run_message": reason,
                 "last_observed_at": None,
                 "stations_selected": 0,
                 "stations_processed": 0,
                 "stations_updated": 0,
                 "series_polled": 0,
+                "api_calls": 0,
                 "timeseries_updated": 0,
                 "observations_upserted": 0,
                 "cross_database_transaction": False,
@@ -887,13 +1043,19 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
                 "empty_series": 0,
                 "checkpoints": 0,
                 "partial": False,
-                "stopped_reason": "poll_disabled",
+                "stopped_reason": reason,
                 "dry_run": args.dry_run,
-                "recovery": recent_recovery("poll_disabled"),
+                "recovery": recovery,
                 **raw_capture.summary_fields(),
             }
         )
         return 0
+
+    if connector_disabled:
+        LOG.info("Connector blondon_nodes poll_enabled=false; exiting normal scheduled run.")
+        return skip("poll_disabled")
+    if not species:
+        return skip("no_eligible_species")
     all_stations = writer.fetch_active_stations(connector_id, args.site_code)
     checkpoints = writer.fetch_station_checkpoints(
         [int(station["id"]) for station in all_stations]
@@ -905,6 +1067,7 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
         selection_time,
         bypass_due=bool(args.site_code or args.start_time),
         limit=args.max_stations,
+        use_pooled_schedule=use_pooled_schedule,
     )
     LOG.info(
         "Selected %s of %s active blondon_nodes stations.",
@@ -912,55 +1075,11 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
         len(all_stations),
     )
     if not stations:
-        recovery = recent_recovery()
-        raw_capture.finalize_safely()
-        emit_run_summary(
-            {
-                "ok": True,
-                "connector_id": connector_id,
-                "connector_code": CONNECTOR_CODE,
-                "run_status": "skipped",
-                "run_message": "no_due_stations",
-                "last_observed_at": None,
-                "stations_selected": 0,
-                "stations_processed": 0,
-                "stations_updated": 0,
-                "series_polled": 0,
-                "timeseries_updated": 0,
-                "observations_upserted": 0,
-                "cross_database_transaction": False,
-                "observations_rows_input": 0,
-                "observations_rows_prepared": 0,
-                "observs_rows_prepared": 0,
-                "observs_written": 0,
-                "observs_enqueued": 0,
-                "observs_receipts_upserted": 0,
-                "pubsub_observs": 0,
-                "secondary_errors": [],
-                "secondary_error_count": 0,
-                "secondary_error_message": None,
-                "observs_error_count": 0,
-                "observs_error_message": None,
-                "null_values_skipped": 0,
-                "source_duplicate_rows_deduplicated": 0,
-                "source_conflicting_duplicate_timestamps": 0,
-                "empty_series": 0,
-                "checkpoints": 0,
-                "partial": False,
-                "stopped_reason": "no_due_stations",
-                "dry_run": args.dry_run,
-                "recovery": recovery,
-                **raw_capture.summary_fields(),
-            }
-        )
-        return 0
+        return skip("no_due_stations")
     stations_selected = len(stations)
-    if not args.dry_run:
-        phenomenon_ids, observed_property_ids = writer.upsert_phenomena(
-            connector_id, species
-        )
-    else:
-        phenomenon_ids, observed_property_ids = {}, {}
+    phenomenon_ids, observed_property_ids = writer.resolve_phenomena(
+        connector_id, species, policy_by_code, repair=not args.dry_run
+    )
     ts_rows = build_nodes_timeseries_rows(
         stations,
         connector_id=connector_id,
@@ -969,8 +1088,8 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
         service_ref=SERVICE_REF,
         species=species,
     )
-    ts_ids = writer.upsert_timeseries(ts_rows) if not args.dry_run else {r["timeseries_ref"]: -i-1 for i, r in enumerate(ts_rows)}
-    unresolved_timeseries_refs = writer.unresolved_timeseries_refs if not args.dry_run else []
+    ts_ids = writer.upsert_timeseries(ts_rows, repair=not args.dry_run)
+    unresolved_timeseries_refs = writer.unresolved_timeseries_refs
     isolated_station_refs = sorted({ref.rsplit(":", 1)[0] for ref in unresolved_timeseries_refs})
     if isolated_station_refs and len(isolated_station_refs) >= stations_selected:
         raise RuntimeError(
@@ -1043,16 +1162,18 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
         successful_last_observed: List[datetime] = []
         station_incomplete = False
         station_polled_at = utcnow()
+        station_start_calls = api_calls
         for sp in species:
             if args.max_api_calls is not None and api_calls >= args.max_api_calls:
                 LOG.warning("Stopping at --max-api-calls=%s", args.max_api_calls)
                 station_incomplete = True
                 stopped_reason = "max_api_calls"
                 break
-            ts_ref = f"{station_ref}:{sp}"; ts_id = ts_ids.get(ts_ref)
+            ts_ref = f"{station_ref}:{sp}"
+            ts_id = ts_ids[ts_ref]
             species_checkpoint = parse_iso(species_last_observed.get(sp))
             station_checkpoint = parse_iso(checkpoint.get("last_observed_at"))
-            checkpoint_start = species_checkpoint or station_checkpoint
+            checkpoint_start = species_checkpoint or (station_checkpoint if use_pooled_schedule else None)
             start_time = explicit_start or max(
                 (
                     checkpoint_start - timedelta(minutes=max(args.overlap_minutes, 0))
@@ -1112,8 +1233,11 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
                         observations_upserted += len(rows_chunk)
                         written_observation_rows.extend(rows_chunk)
                     if last_at and eligible_observation(last_at) and last_value is not None:
-                        species_last_observed[sp] = last_at
                         parsed_last_at = parse_iso(last_at)
+                        if use_pooled_schedule or species_checkpoint is None or (
+                            parsed_last_at is not None and parsed_last_at >= species_checkpoint
+                        ):
+                            species_last_observed[sp] = last_at
                         if parsed_last_at:
                             successful_last_observed.append(parsed_last_at)
                     observs_rows_prepared += sum(len(chunk) for chunk in committed_chunks)
@@ -1144,6 +1268,8 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
             if args.sleep_seconds:
                 time.sleep(args.sleep_seconds)
 
+        if api_calls == station_start_calls:
+            continue
         previous_last_observed = parse_iso(checkpoint.get("last_observed_at"))
         successful_last_observed = [at for at in successful_last_observed if eligible_observation(at)]
         latest_success = max(successful_last_observed) if successful_last_observed else None
@@ -1151,14 +1277,18 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
             [value for value in (previous_last_observed, latest_success) if value is not None],
             default=None,
         )
-        samples = lag_samples(checkpoint.get("ingest_lag_samples"))
-        if latest_success is not None:
+        if use_pooled_schedule:
+            samples = lag_samples(checkpoint.get("ingest_lag_samples"))
+        else:
+            # The ten retained samples have no per-species provenance.
+            samples = checkpoint.get("ingest_lag_samples", [])
+        if use_pooled_schedule and latest_success is not None:
             samples.append(max(0, round((station_polled_at - latest_success).total_seconds())))
             samples = samples[-10:]
 
         if station_errors or station_incomplete:
             next_due_at = station_polled_at + timedelta(minutes=5)
-        elif len(samples) < 10 or station_last_observed is None:
+        elif not use_pooled_schedule or len(samples) < 10 or station_last_observed is None:
             next_due_at = station_polled_at + timedelta(minutes=5)
         else:
             next_due_at = station_last_observed + timedelta(
@@ -1278,17 +1408,17 @@ def run_ingest(args: argparse.Namespace, raw_capture: NodesRawCapture) -> int:
     return 0
 
 
-def main() -> int:
+def main(*, scheduled: bool = False) -> int:
     args = parse_args()
     raw_capture = NodesRawCapture.from_environment()
     try:
-        return run_ingest(args, raw_capture)
+        return run_ingest(args, raw_capture, scheduled=scheduled)
     finally:
         raw_capture.finalize_safely()
 
 
 if __name__ == "__main__":
     try:
-        raise SystemExit(main())
+        raise SystemExit(main(scheduled=globals().get("_scheduled_cloud_run_child") is True))
     finally:
         flush_service_egress_metrics()

@@ -251,6 +251,16 @@ def run(payload: Dict[str, Any]) -> int:
 
     connector_id = int(claim.get("connector_id") or connector["id"])
     args = validated_cli_args(payload)
+    if trigger_mode == "scheduled" and len(args) == 2:
+        # Only an admitted, unscoped scheduled child receives this internal marker.
+        # Keep the script-path override and the child's normal __main__ cleanup.
+        args[1:1] = [
+            "-c",
+            "import runpy, sys\n"
+            "sys.argv.pop(0)\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__', "
+            "init_globals={'_scheduled_cloud_run_child': True})",
+        ]
     try:
         process = subprocess.run(args, text=True, capture_output=True)
     except Exception as exc:

@@ -9,12 +9,13 @@ import time
 import uuid
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 import httpx
 from postgrest import SyncPostgrestClient
 
 from scripts.blondon_nodes.blondon_nodes_database import BlondonNodesDatabase
+from scripts.blondon_nodes.blondon_nodes_reference_data import SPECIES_CONFIG
 from scripts.uk_aq_service_egress_metrics import configured_service_egress_metrics
 
 CONFIG_ENV = "BLONDON_NODES_RECOVERY_CONFIG"
@@ -95,9 +96,111 @@ def source_instant(value: Any) -> datetime | None:
         return None
 
 
+def validate_recovery_scan(
+    scan: Any, policy: Sequence[Mapping[str, Any]], config: Mapping[str, Any],
+    connector_id: int, service_ref: str, token: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    if not isinstance(scan, dict):
+        raise ValueError("Invalid Nodes recovery scan response")
+    tasks = scan.get("tasks")
+    task_count = scan.get("task_count")
+    if not isinstance(tasks, list) or type(task_count) is not int or task_count != len(tasks):
+        raise ValueError("Incomplete Nodes recovery task batch")
+    if scan.get("status") == "deferred" and scan.get("reason") == "scan_busy" and not tasks:
+        return {"status": "deferred", "reason": "scan_busy", "task_count": 0}, []
+    if scan.get("status") != "scanned" or scan.get("claim_token") != token:
+        raise ValueError("Invalid Nodes recovery scan status or claim token")
+
+    counters = {}
+    for name in (
+        "examined_timeseries", "candidate_missing_hours", "cadence_unconfirmed",
+        "retry_deferred_timeseries", "remaining_due_timeseries", "claim_count",
+    ):
+        count = scan.get(name)
+        if type(count) is not int or count < 0:
+            raise ValueError("Invalid Nodes recovery scan counts")
+        counters[name] = count
+    examined = counters["examined_timeseries"]
+    if (
+        not task_count <= examined <= config["scan_limit"]
+        or counters["claim_count"] != examined or counters["cadence_unconfirmed"] > examined
+    ):
+        raise ValueError("Invalid Nodes recovery scan and claim limits")
+    window_start = source_instant(scan.get("window_start"))
+    window_end = source_instant(scan.get("window_end"))
+    if (
+        window_start is None or window_end is None or window_start >= window_end
+        or window_end - window_start > timedelta(hours=config["horizon_hours"] - config["lag_hours"])
+    ):
+        raise ValueError("Invalid Nodes recovery scan window")
+
+    policy_by_code = {row["code"]: row for row in policy}
+    series_ids = set()
+    series_refs = set()
+    station_ids = {}
+    station_refs = {}
+    phenomenon_ids = {}
+    phenomenon_species = {}
+    missing_count = 0
+    validated = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            raise ValueError("Invalid Nodes recovery task")
+        species = task.get("species")
+        definition = SPECIES_CONFIG.get(species) if isinstance(species, str) else None
+        property_row = policy_by_code.get(definition["observed_property_code"]) if definition else None
+        station_ref, series_ref = task.get("station_ref"), task.get("timeseries_ref")
+        series_id, station_id = task.get("timeseries_id"), task.get("station_id")
+        phenomenon_id, attempt = task.get("phenomenon_id"), task.get("attempt_index")
+        if (
+            property_row is None or property_row["poll_enabled"] is not True
+            or not isinstance(station_ref, str) or not station_ref or station_ref != station_ref.strip()
+            or series_ref != f"{station_ref}:{species}" or task.get("service_ref") != service_ref
+            or type(task.get("connector_id")) is not int or task["connector_id"] != connector_id
+            or type(series_id) is not int or not 0 < series_id <= 2**31 - 1
+            or type(station_id) is not int or station_id <= 0
+            or type(phenomenon_id) is not int or phenomenon_id <= 0
+            or task.get("source_label") != definition["source_label"]
+            or type(task.get("observed_property_id")) is not int
+            or task["observed_property_id"] != property_row["id"]
+            or task.get("observed_property_code") != property_row["code"]
+            or type(attempt) is not int or not 1 <= attempt <= config["max_attempts_per_day"]
+            or series_id in series_ids or series_ref in series_refs
+            or station_ids.setdefault(station_ref, station_id) != station_id
+            or station_refs.setdefault(station_id, station_ref) != station_ref
+            or phenomenon_ids.setdefault(species, phenomenon_id) != phenomenon_id
+            or phenomenon_species.setdefault(phenomenon_id, species) != species
+        ):
+            raise ValueError("Invalid or conflicting Nodes recovery task identity")
+        series_ids.add(series_id)
+        series_refs.add(series_ref)
+
+        missing = task.get("missing_hours")
+        if not isinstance(missing, list) or not 1 <= len(missing) <= config["horizon_hours"]:
+            raise ValueError("Invalid Nodes recovery claimed hours")
+        hours = []
+        for value in missing:
+            at = source_instant(value)
+            if (
+                at is None or not window_start <= at <= window_end
+                or at.minute or at.second or at.microsecond or (hours and at <= hours[-1])
+            ):
+                raise ValueError("Invalid or duplicate Nodes recovery claimed hour")
+            hours.append(at)
+        missing_count += len(hours)
+        validated.append({**task, "missing_hours": hours})
+    if missing_count != counters["candidate_missing_hours"]:
+        raise ValueError("Incomplete Nodes recovery candidate hours")
+    return {
+        "status": "scanned", **counters, "task_count": task_count,
+        "window_start": scan["window_start"], "window_end": scan["window_end"],
+    }, validated
+
+
 def run_recent_recovery(
     *, writer: Any, api_key: str, raw_capture: Any, client_factory: Callable,
     build_rows: Callable, observs_factory: Callable, run_started: float,
+    policy: Sequence[Mapping[str, Any]], connector_id: int, service_ref: str,
     skip_reason: str | None = None,
 ) -> dict[str, Any]:
     invocation_started_at = datetime.now(timezone.utc)
@@ -109,6 +212,7 @@ def run_recent_recovery(
         "authentic_recoveries": 0, "existing_values_preserved": 0,
         "ownership_deferred": 0, "unresolved_gaps": 0,
         "retry_deferred_timeseries": 0, "remaining_due_timeseries": 0,
+        "claim_count": 0, "task_count": 0,
         "secondary_error_count": 0, "secondary_rows_delivered": 0,
         "secondary_rows_deferred": 0,
         "source_duplicate_rows_deduplicated": 0,
@@ -140,17 +244,17 @@ def run_recent_recovery(
             database = writer.observation_database or BlondonNodesDatabase.from_environment()
             stack.callback(database.close)
             phase = "scan"
-            scan = public.rpc("uk_aq_rpc_blondon_nodes_recovery_scan_v1", {
+            scan = public.rpc("uk_aq_rpc_blondon_nodes_recovery_scan_v2", {
                 "p_config": sql_config,
                 "p_retention_days": RECOVERY_SQL_RETENTION_ARGUMENT_DAYS,
                 "p_claim_token": token,
+                "p_policy": [dict(row) for row in policy],
             }).execute().data
-            if not isinstance(scan, dict):
-                raise ValueError("Unexpected recovery scan result")
-            tasks = scan.pop("tasks", [])
-            report.update(scan)
+            phase = "validate_claims"
+            scan_summary, tasks = validate_recovery_scan(scan, policy, config, connector_id, service_ref, token)
+            report.update(scan_summary)
             report["unresolved_gaps"] = report["candidate_missing_hours"]
-            if scan["status"] == "deferred":
+            if report["status"] == "deferred":
                 return report
             if report["remaining_due_timeseries"]:
                 report["limits_reached"].append("scan_limit")
@@ -180,10 +284,7 @@ def run_recent_recovery(
                     break
                 missing = task["missing_hours"]
                 groups: list[list[datetime]] = []
-                for text in missing:
-                    at = source_instant(text)
-                    if at is None:
-                        raise ValueError("Invalid claimed recovery timestamp")
+                for at in missing:
                     if (not groups or len(groups[-1]) >= config["request_span_hours"]
                             or at != groups[-1][-1] + timedelta(hours=1)):
                         groups.append([])
@@ -224,6 +325,15 @@ def run_recent_recovery(
                     eligible, task["timeseries_id"], task["connector_id"],
                     task["station_id"], task["station_ref"], task["species"],
                 )
+                if any(
+                    row["connector_id"] != connector_id
+                    or row["timeseries_id"] != task["timeseries_id"]
+                    or row["station_id"] != task["station_id"]
+                    or row["species"] != task["species"]
+                    or source_instant(row["observed_at"]) not in wanted
+                    for row in rows
+                ):
+                    raise ValueError("Nodes recovery prepared rows exceed validated claim scope")
                 report["source_duplicate_rows_deduplicated"] += duplicates
                 report["source_conflicting_duplicate_timestamps"] += conflicts
                 valid = {source_instant(row["observed_at"]) for row in rows}
