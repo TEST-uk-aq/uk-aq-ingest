@@ -33,7 +33,7 @@ jobs:
       id-token: write
     env:
       PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
-      REGION: ${{ vars.GCP_REGION || 'europe-west2' }}
+      REGION: ${{ vars.GCP_SOS_REGION || vars.GCP_REGION || 'europe-west2' }}
       REPO: ${{ vars.GCP_ARTIFACT_REPO || 'uk-aq' }}
       SERVICE_NAME: ${{ vars.GCP_SOS_SERVICE_NAME || vars.GCP_SOS_JOB_NAME || 'uk-aq-sos-ingest' }}
       SOS_SERVICE_ACCOUNT: ${{ vars.GCP_SOS_SERVICE_ACCOUNT || vars.GCP_SOS_JOB_SERVICE_ACCOUNT || '' }}
