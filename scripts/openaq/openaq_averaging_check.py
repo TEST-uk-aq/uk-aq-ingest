@@ -322,8 +322,10 @@ def due_series(
 ) -> List[Dict[str, Any]]:
     ranked: List[Tuple[int, str, float, Dict[str, Any]]] = []
     for row in series:
-        location_last = location_times.get(row["station_ref"])
-        active = location_last is not None and now - location_last <= ACTIVE_WITHIN
+        # OpenAQ's location time can be months behind its sensors (DEFRA),
+        # so our own last reading also counts.
+        seen = [t for t in (location_times.get(row["station_ref"]), row["last_value_at"]) if t]
+        active = bool(seen) and now - max(seen) <= ACTIVE_WITHIN
         priority = due_priority(row, active, now)
         if priority is not None:
             checked_at = parse_time(row["checked_at"], now)
