@@ -14,7 +14,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import requests
 
@@ -28,9 +28,12 @@ from scripts.official_networks.graph_parser import (
     parse_embedded_graph_data,
 )
 from scripts.official_networks.ni_parser import acquire_ni_observations
+from scripts.official_networks.observed_property_policy import (
+    evaluate_eligibility,
+    validate_policy_snapshot,
+)
 from scripts.official_networks.official_network_database import OfficialNetworkDatabase
 from scripts.official_networks.profiles import (
-    PROPERTY_TO_SPEC,
     OfficialNetworkProfile,
     get_profile,
 )
@@ -43,6 +46,8 @@ DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_RETRIES = 3
 RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
 SITE_FETCH_WORKERS = 4
+PAGE_SIZE = 1000
+IDENTITY_DIAGNOSTIC_LIMIT = 20
 
 
 def response_rows(response: Any) -> List[Dict[str, Any]]:
@@ -454,46 +459,73 @@ class IngestDatabase:
             )
         return row
 
-    def stations(self, site_code: Optional[str] = None) -> List[Dict[str, Any]]:
-        query = (
-            self.core.table("stations")
-            .select("id,station_ref,station_name,label,removed_at")
-            .eq("connector_id", self.profile.connector_id)
-        )
-        if site_code:
-            query = query.eq("station_ref", site_code.upper())
-        rows = response_rows(query.execute())
-        return [row for row in rows if row.get("removed_at") is None]
-
-    def timeseries(self, station_ids: Sequence[int]) -> List[Dict[str, Any]]:
-        if not station_ids:
-            return []
+    @staticmethod
+    def _all_rows(build_query: Callable[[], Any]) -> List[Dict[str, Any]]:
+        # A PostgREST row cap can shorten any page, so only an empty page ends the read.
         rows: List[Dict[str, Any]] = []
-        for offset in range(0, len(station_ids), 100):
-            response = (
-                self.core.table("timeseries")
-                .select(
-                    "id,timeseries_ref,station_id,uom,ended_at,"
-                    "observed_property_id,extras"
-                )
-                .eq("connector_id", self.profile.connector_id)
-                .in_("station_id", list(station_ids[offset : offset + 100]))
+        while True:
+            page = response_rows(
+                build_query()
+                .order("id")
+                .range(len(rows), len(rows) + PAGE_SIZE - 1)
                 .execute()
             )
-            rows.extend(response_rows(response))
+            if not page:
+                return rows
+            rows.extend(page)
+
+    def observed_property_policy(self) -> Dict[int, Mapping[str, Any]]:
+        """Read one policy snapshot and check it against the property catalogue."""
+        try:
+            rows = self.public.rpc(
+                "uk_aq_rpc_observed_property_policy_v1", {}
+            ).execute().data
+            catalogue = self._all_rows(
+                lambda: self.core.table("observed_properties").select("id,code")
+            )
+        except Exception:
+            raise RuntimeError(
+                f"{self.profile.connector_code} could not read the IngestDB "
+                "observed-property policy"
+            ) from None
+        return validate_policy_snapshot(rows, catalogue)
+
+    def stations(self, site_code: Optional[str] = None) -> List[Dict[str, Any]]:
+        def query() -> Any:
+            builder = (
+                self.core.table("stations")
+                .select("id,station_ref,station_name,label,removed_at")
+                .eq("connector_id", self.profile.connector_id)
+            )
+            if site_code:
+                builder = builder.eq("station_ref", site_code.upper())
+            return builder
+
+        return [row for row in self._all_rows(query) if row.get("removed_at") is None]
+
+    def timeseries(self, station_ids: Sequence[int]) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for offset in range(0, len(station_ids), 100):
+            batch = list(station_ids[offset : offset + 100])
+            rows.extend(
+                self._all_rows(
+                    lambda: self.core.table("timeseries")
+                    .select(
+                        "id,timeseries_ref,station_id,uom,ended_at,"
+                        "observed_property_id,phenomenon_id,extras"
+                    )
+                    .eq("connector_id", self.profile.connector_id)
+                    .in_("station_id", batch)
+                )
+            )
         return [row for row in rows if row.get("ended_at") is None]
 
-    def property_codes(self, property_ids: Sequence[int]) -> Dict[int, str]:
-        ids = sorted(set(int(value) for value in property_ids if value is not None))
-        if not ids:
-            return {}
-        response = (
-            self.core.table("observed_properties")
-            .select("id,code")
-            .in_("id", ids)
-            .execute()
+    def phenomena(self) -> List[Dict[str, Any]]:
+        return self._all_rows(
+            lambda: self.core.table("phenomena")
+            .select("id,connector_id,observed_property_id")
+            .eq("connector_id", self.profile.connector_id)
         )
-        return {int(row["id"]): str(row["code"]) for row in response_rows(response)}
 
     def write_observations(
         self, rows: Sequence[Dict[str, Any]], acquisition_method: str
@@ -762,9 +794,10 @@ def run_ingest(
     if start >= end:
         raise ValueError("start_time must be before end_time")
 
+    # One snapshot per run, before station selection and any provider request.
+    policy = db.observed_property_policy()
+
     stations = db.stations(site_code)
-    if max_stations is not None:
-        stations = stations[: max(0, max_stations)]
     if not stations:
         return {
             "ok": True,
@@ -778,22 +811,57 @@ def run_ingest(
             "last_observed_at": None,
         }
 
-    timeseries = db.timeseries([int(row["id"]) for row in stations])
-    property_codes = db.property_codes(
-        [int(row["observed_property_id"]) for row in timeseries if row.get("observed_property_id")]
+    eligibility = evaluate_eligibility(
+        profile.connector_id,
+        stations,
+        db.timeseries([int(row["id"]) for row in stations]),
+        db.phenomena(),
+        policy,
     )
-    by_station: Dict[int, Dict[str, Dict[str, Any]]] = defaultdict(dict)
-    for row in timeseries:
-        property_id = row.get("observed_property_id")
-        if property_id is None:
-            continue
-        property_code = property_codes.get(int(property_id))
-        if property_code in PROPERTY_TO_SPEC:
-            by_station[int(row["station_id"])][property_code] = row
+    by_station = eligibility.series_by_station
+    stations = eligibility.stations
+    if max_stations is not None:
+        stations = stations[: max(0, max_stations)]
+
+    identity_failed = len(eligibility.identity_failures)
+    identity_note = (
+        f", {identity_failed} series identity failures" if identity_failed else ""
+    )
+    warnings: List[str] = list(
+        eligibility.identity_failures[:IDENTITY_DIAGNOSTIC_LIMIT]
+    )
+    if identity_failed > IDENTITY_DIAGNOSTIC_LIMIT:
+        warnings.append(
+            f"{identity_failed - IDENTITY_DIAGNOSTIC_LIMIT} further identity "
+            "failures not listed"
+        )
+
+    if not stations:
+        if eligibility.stations:  # max_stations removed every eligible station
+            run_status = "partial" if identity_failed else "succeeded"
+            message = "no_active_stations"
+        else:
+            run_status = "failed" if identity_failed else "succeeded"
+            message = "no_eligible_series"
+        return {
+            "ok": run_status != "failed",
+            "connector_id": profile.connector_id,
+            "connector_code": connector_code,
+            "network_id": profile.network_id,
+            "run_status": run_status,
+            "run_message": message + identity_note,
+            "stations_updated": 0,
+            "observations_upserted": 0,
+            "timeseries_updated": 0,
+            "series_polled": 0,
+            "last_observed_at": None,
+            **eligibility.summary_counts,
+            "warnings": warnings,
+            "dry_run": dry_run,
+        }
 
     http = HttpClient()
     acquisition_method: str
-    warnings: List[str] = []
 
     if connector_code == "ni":
         observations, stats, source_warnings = acquire_ni_observations(
@@ -869,6 +937,7 @@ def run_ingest(
         stats.get("stations_failed", 0)
         or stats.get("series_failed", 0)
         or stats.get("source_failures", 0)
+        or identity_failed
     ):
         run_status = "partial"
         ok = True
@@ -916,7 +985,7 @@ def run_ingest(
         "connector_code": connector_code,
         "network_id": profile.network_id,
         "run_status": run_status,
-        "run_message": message,
+        "run_message": message + identity_note,
         "acquisition_method": acquisition_method,
         "stations_updated": 0,
         "stations_attempted": stats.get("stations_attempted", 0),
@@ -936,6 +1005,7 @@ def run_ingest(
         "timeseries_updated": timeseries_updated,
         "series_polled": stats.get("series_polled", 0),
         "series_failed": stats.get("series_failed", 0),
+        **eligibility.summary_counts,
         "source_failures": stats.get("source_failures", 0),
         "graph_period_days": stats.get("graph_period_days"),
         **(
