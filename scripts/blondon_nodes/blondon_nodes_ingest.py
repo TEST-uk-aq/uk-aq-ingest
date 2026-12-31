@@ -898,17 +898,12 @@ def select_due_stations(
     now: datetime,
     bypass_due: bool,
     limit: Optional[int],
-    use_pooled_schedule: bool = True,
 ) -> List[Dict[str, Any]]:
     due = []
     for station in stations:
         checkpoint = checkpoints.get(int(station["id"]), {})
         last_polled = parse_iso(checkpoint.get("last_polled_at"))
         next_due = parse_iso(checkpoint.get("next_due_at"))
-        if not use_pooled_schedule:
-            # A prior due time may include an excluded species and pooled lag.
-            prompt_due = last_polled + timedelta(minutes=5) if last_polled else None
-            next_due = min(next_due, prompt_due) if next_due and prompt_due else prompt_due
         if not bypass_due and next_due is not None and next_due > now:
             continue
         order = (
@@ -1067,7 +1062,6 @@ def run_ingest(
         selection_time,
         bypass_due=bool(args.site_code or args.start_time),
         limit=args.max_stations,
-        use_pooled_schedule=use_pooled_schedule,
     )
     LOG.info(
         "Selected %s of %s active blondon_nodes stations.",
@@ -1277,18 +1271,14 @@ def run_ingest(
             [value for value in (previous_last_observed, latest_success) if value is not None],
             default=None,
         )
-        if use_pooled_schedule:
-            samples = lag_samples(checkpoint.get("ingest_lag_samples"))
-        else:
-            # The ten retained samples have no per-species provenance.
-            samples = checkpoint.get("ingest_lag_samples", [])
-        if use_pooled_schedule and latest_success is not None:
+        samples = lag_samples(checkpoint.get("ingest_lag_samples"))
+        if latest_success is not None:
             samples.append(max(0, round((station_polled_at - latest_success).total_seconds())))
             samples = samples[-10:]
 
         if station_errors or station_incomplete:
             next_due_at = station_polled_at + timedelta(minutes=5)
-        elif not use_pooled_schedule or len(samples) < 10 or station_last_observed is None:
+        elif len(samples) < 10 or station_last_observed is None:
             next_due_at = station_polled_at + timedelta(minutes=5)
         else:
             next_due_at = station_last_observed + timedelta(
