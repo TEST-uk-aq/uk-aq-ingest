@@ -3,6 +3,8 @@ run-name: ${{ inputs.scheduler_due_at != '' && format('UK-AQ Stations Daily Sync
 
 permissions:
   contents: write
+  # Lets this run dispatch the OpenAQ trigger workflow.
+  actions: write
 
 on:
   # Intended external schedule:
@@ -480,6 +482,16 @@ jobs:
           resp.raise_for_status()
           print("Resumed openaq polling.")
           PY
+
+      # Pausing polling ends OpenAQ's Cloud Tasks chain. Restart it now rather
+      # than waiting for the safety trigger. A failure here never fails the run.
+      - name: Trigger OpenAQ poll
+        id: trigger_openaq_poll
+        if: always() && steps.resume_openaq_polling.outcome == 'success'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run uk_aq_openaq_trigger.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME}"
 
       - name: Keep OpenAQ polling unchanged
         id: keep_openaq_polling_unchanged

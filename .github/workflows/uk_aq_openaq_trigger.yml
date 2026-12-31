@@ -1,0 +1,106 @@
+name: Trigger OpenAQ Poll
+
+# Restarts OpenAQ polling on demand. Run it by hand, or let Daily Stations
+# dispatch it after it resumes polling. A green run means the service accepted
+# the request; with polling switched off the service records a skipped run.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: uk-aq-openaq-trigger
+  cancel-in-progress: false
+
+jobs:
+  trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+      REGION: ${{ vars.GCP_REGION || 'europe-west2' }}
+      SERVICE_NAME: ${{ vars.GCP_OPENAQ_SERVICE_NAME || 'uk-aq-openaq-ingest' }}
+      GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      GCP_SERVICE_ACCOUNT: ${{ vars.GCP_SERVICE_ACCOUNT }}
+      GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+    steps:
+      - name: Validate configuration
+        env:
+          UK_AQ_EDGE_UPSTREAM_SECRET: ${{ secrets.UK_AQ_EDGE_UPSTREAM_SECRET }}
+        run: |
+          if [ -z "${PROJECT_ID}" ]; then
+            echo "Missing GCP_PROJECT_ID."
+            exit 1
+          fi
+          if [ -z "${UK_AQ_EDGE_UPSTREAM_SECRET}" ]; then
+            echo "Missing UK_AQ_EDGE_UPSTREAM_SECRET."
+            exit 1
+          fi
+          if { [ -z "${GCP_WORKLOAD_IDENTITY_PROVIDER}" ] || [ -z "${GCP_SERVICE_ACCOUNT}" ]; } && [ -z "${GCP_SA_KEY}" ]; then
+            echo "Missing Google auth config."
+            exit 1
+          fi
+
+      - name: Authenticate to Google Cloud (WIF)
+        if: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER != '' && env.GCP_SERVICE_ACCOUNT != '' }}
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (Service Account Key fallback)
+        if: ${{ env.GCP_WORKLOAD_IDENTITY_PROVIDER == '' || env.GCP_SERVICE_ACCOUNT == '' }}
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          credentials_json: ${{ env.GCP_SA_KEY }}
+
+      - name: Setup gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db
+
+      - name: Trigger OpenAQ poll
+        env:
+          UK_AQ_EDGE_UPSTREAM_SECRET: ${{ secrets.UK_AQ_EDGE_UPSTREAM_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.request
+
+          url = subprocess.check_output(
+              [
+                  "gcloud", "run", "services", "describe", os.environ["SERVICE_NAME"],
+                  "--project", os.environ["PROJECT_ID"],
+                  "--region", os.environ["REGION"],
+                  "--format=value(status.url)",
+              ],
+              text=True,
+          ).strip()
+          if not url:
+              raise SystemExit("OpenAQ service URL not found.")
+          request = urllib.request.Request(
+              url,
+              data=b'{"trigger_mode":"manual"}',
+              headers={
+                  "Content-Type": "application/json",
+                  "x-uk-aq-upstream-auth": os.environ["UK_AQ_EDGE_UPSTREAM_SECRET"],
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=330) as response:
+                  body = json.load(response)
+          except urllib.error.HTTPError as error:
+              if error.code in (409, 429):
+                  print(f"OpenAQ is busy with another request (HTTP {error.code}); nothing to do.")
+                  sys.exit(0)
+              raise SystemExit(f"OpenAQ trigger failed with HTTP {error.code}.")
+          if body.get("ok") is not True:
+              raise SystemExit("OpenAQ trigger was not accepted.")
+          print("OpenAQ trigger accepted.")
+          PY
