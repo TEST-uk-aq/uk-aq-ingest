@@ -113,3 +113,15 @@ Any supplied connector code other than `blondon_communities` is rejected. In
 particular, the old connector code `breathelondon` is not accepted as an alias.
 
 See [bounded-ingestion handover](../../BOUNDED_INGESTION_HANDOVER.md) for per-species windows, manual retained recovery, SQL prerequisites and TEST acceptance.
+
+## Observed-property polling policy
+
+The shared ingest honours `observed_properties.poll_enabled` for `IPM25`
+(`pm25`) and `INO2` (`no2`). It reads one snapshot per run (per segment in the
+Durable Object) and checks it against the whole catalogue before station
+selection or any provider request. A missing, incomplete or conflicting
+snapshot fails the run. Paused species make no provider request and write no
+observation or species checkpoint. With both paused, the run is recorded as
+`skipped` with `no_eligible_species`. Each run record stores the collected
+`species` and `species_paused`. Station scheduling does not change with the
+number of enabled species. Reference discovery still covers both species.

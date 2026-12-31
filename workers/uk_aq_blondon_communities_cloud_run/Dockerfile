@@ -19,6 +19,7 @@ COPY supabase/functions/ingest_breathelondon/ingest.ts /app/runtime/ingest_blond
 COPY supabase/functions/ingest_breathelondon/ownership.ts /app/runtime/ingest_blondon_communities/ownership.ts
 COPY supabase/functions/ingest_breathelondon/ownership.ts /app/supabase/functions/ingest_breathelondon/ownership.ts
 COPY supabase/functions/ingest_breathelondon/breathelondon_database.ts /app/runtime/ingest_blondon_communities/breathelondon_database.ts
+COPY supabase/functions/ingest_breathelondon/poll_policy.ts /app/runtime/ingest_blondon_communities/poll_policy.ts
 COPY supabase/functions/ingest_breathelondon/cloud_run_ingest.ts /app/runtime/ingest_blondon_communities/cloud_run_ingest.ts
 COPY supabase/functions/ingest_breathelondon/cloud_run_node_postgres_adapter.ts /app/runtime/ingest_blondon_communities/cloud_run_node_postgres_adapter.ts
 COPY supabase/functions/ingest_breathelondon/performance_diagnostics.ts /app/runtime/ingest_blondon_communities/performance_diagnostics.ts

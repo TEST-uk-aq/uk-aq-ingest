@@ -527,6 +527,9 @@ const STORED_RESPONSE_PAYLOAD_KEYS = [
   "observs_receipts_upserted",
   "observs_enqueued",
   "series_polled",
+  "species",
+  "species_paused",
+  "source_windows_requested",
 ] as const;
 
 function compactRunResponsePayload(
