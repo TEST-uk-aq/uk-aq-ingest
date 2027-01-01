@@ -461,18 +461,21 @@ class IngestDatabase:
 
     @staticmethod
     def _all_rows(build_query: Callable[[], Any]) -> List[Dict[str, Any]]:
-        # A PostgREST row cap can shorten any page, so only an empty page ends the read.
+        # A PostgREST row cap can shorten any page. Stop at the exact count or an empty page.
         rows: List[Dict[str, Any]] = []
         while True:
-            page = response_rows(
+            response = (
                 build_query()
                 .order("id")
                 .range(len(rows), len(rows) + PAGE_SIZE - 1)
                 .execute()
             )
+            page = response_rows(response)
             if not page:
                 return rows
             rows.extend(page)
+            if response.count is not None and len(rows) >= response.count:
+                return rows
 
     def observed_property_policy(self) -> Dict[int, Mapping[str, Any]]:
         """Read one policy snapshot and check it against the property catalogue."""
@@ -481,7 +484,7 @@ class IngestDatabase:
                 "uk_aq_rpc_observed_property_policy_v1", {}
             ).execute().data
             catalogue = self._all_rows(
-                lambda: self.core.table("observed_properties").select("id,code")
+                lambda: self.core.table("observed_properties").select("id,code", count="exact")
             )
         except Exception:
             raise RuntimeError(
@@ -494,7 +497,7 @@ class IngestDatabase:
         def query() -> Any:
             builder = (
                 self.core.table("stations")
-                .select("id,station_ref,station_name,label,removed_at")
+                .select("id,station_ref,station_name,label,removed_at", count="exact")
                 .eq("connector_id", self.profile.connector_id)
             )
             if site_code:
@@ -512,7 +515,8 @@ class IngestDatabase:
                     lambda: self.core.table("timeseries")
                     .select(
                         "id,timeseries_ref,station_id,uom,ended_at,"
-                        "observed_property_id,phenomenon_id,extras"
+                        "observed_property_id,phenomenon_id,extras",
+                        count="exact",
                     )
                     .eq("connector_id", self.profile.connector_id)
                     .in_("station_id", batch)
@@ -523,7 +527,7 @@ class IngestDatabase:
     def phenomena(self) -> List[Dict[str, Any]]:
         return self._all_rows(
             lambda: self.core.table("phenomena")
-            .select("id,connector_id,observed_property_id")
+            .select("id,connector_id,observed_property_id", count="exact")
             .eq("connector_id", self.profile.connector_id)
         )
 
